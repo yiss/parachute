@@ -1,0 +1,20 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { width: 1512px; height: 982px; overflow: hidden; font: 13px -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif; color: #1d1d1f;
+  background: linear-gradient(135deg, #3a6ea5, #8e5ea2 60%, #d9826b); position: relative; }
+.menubar { height: 25px; background: rgba(240,240,245,.85); display: flex; align-items: center; gap: 18px; padding: 0 14px; font-size: 13px; }
+.menubar b { font-weight: 700; }
+.menubar .right { margin-left: auto; display: flex; gap: 14px; }
+.win { position: absolute; background: #fff; border-radius: 10px; box-shadow: 0 20px 60px rgba(0,0,0,.45), 0 0 0 .5px rgba(0,0,0,.3); overflow: hidden; }
+.titlebar { height: 38px; background: #ececec; border-bottom: 1px solid #d0d0d0; display: flex; align-items: center; padding: 0 12px; gap: 8px; position: relative; }
+.lights { display: flex; gap: 8px; }
+.lights i { width: 12px; height: 12px; border-radius: 50%; display: block; }
+.lights i:nth-child(1) { background: #ff5f57; } .lights i:nth-child(2) { background: #febc2e; } .lights i:nth-child(3) { background: #28c840; }
+.title { position: absolute; left: 0; right: 0; text-align: center; font-weight: 600; color: #4a4a4a; pointer-events: none; }
+.toolbar-btn { margin-left: 8px; padding: 3px 9px; border-radius: 5px; background: #fff; border: 1px solid #ccc; font-size: 12px; }
+.sidebar { background: #f2f2f4; border-right: 1px solid #ddd; padding: 10px; }
+.sidebar div { padding: 5px 8px; border-radius: 6px; }
+.sidebar .sel { background: #d6d6db; }
+.btn { display: inline-block; padding: 4px 14px; border-radius: 6px; background: #fff; border: 1px solid #c7c7c7; font-size: 13px; }
+.btn.primary { background: #0a84ff; color: #fff; border-color: #0a84ff; }
+.dock { position: absolute; bottom: 6px; left: 50%; transform: translateX(-50%); height: 62px; padding: 6px 10px; background: rgba(255,255,255,.35); border-radius: 18px; display: flex; gap: 8px; }
+.dock i { width: 50px; height: 50px; border-radius: 12px; display: block; }

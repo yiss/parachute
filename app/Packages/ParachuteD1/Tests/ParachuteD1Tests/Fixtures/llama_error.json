@@ -1,0 +1,1 @@
+{"error":{"code":400,"message":"questions.b: \"type\" must be one of: choice, score, noul","type":"invalid_request_error"}}

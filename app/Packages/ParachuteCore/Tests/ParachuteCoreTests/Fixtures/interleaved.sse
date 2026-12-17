@@ -1,0 +1,30 @@
+: keep-alive
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_00_say", "type": "function", "function": {"name": "say", "arguments": ""}}]}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"at\": {\"x\": 120, \"y\": 4"}}]}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "id": "call_01_click", "type": "function", "function": {"name": "click", "arguments": ""}}]}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "0}, \"text\": \"Caf\\u00"}}]}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "function": {"arguments": "{\"x\": 10.5, \"y\": \"20\", \"label\": \"Clicking \\\"OK\\\"\""}}]}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "e9 \\"}}]}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "call_02_key", "type": "function", "function": {"name": "key", "arguments": ""}}]}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"menu\\\" \\ud83d"}}]}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "function": {"arguments": "{\"combo\": \"cmd+}\"}"}}]}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\\ude80 done\", \"kind\": \"bare\"}"}}]}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "function": {"arguments": ", \"count\": 2}"}}]}, "finish_reason": null}], "usage": null}
+
+data: {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 1000, "completion_tokens": 60, "total_tokens": 1060, "prompt_cache_hit_tokens": 896, "prompt_cache_miss_tokens": 104}}
+
+data: [DONE]
+
