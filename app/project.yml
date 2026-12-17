@@ -1,0 +1,110 @@
+name: Parachute
+options:
+  bundleIdPrefix: app.parachute
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "26.0"
+    ENABLE_HARDENED_RUNTIME: YES
+    SWIFT_STRICT_CONCURRENCY: complete
+    DEAD_CODE_STRIPPING: YES
+
+packages:
+  ParachuteKit:
+    path: Packages/ParachuteKit
+  ParachuteCore:
+    path: Packages/ParachuteCore
+  ParachuteVoice:
+    path: Packages/ParachuteVoice
+  ParachuteVision:
+    path: Packages/ParachuteVision
+  ParachuteD1:
+    path: Packages/ParachuteD1
+
+targets:
+  Parachute:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/Parachute
+      - path: Resources
+        buildPhase: resources
+    dependencies:
+      - package: ParachuteKit
+      - package: ParachuteCore
+        product: ParachuteCore
+      - package: ParachuteVoice
+        product: ParachuteVoice
+      - package: ParachuteD1
+        product: ParachuteD1
+      - package: ParachuteVision
+        product: ParachuteVision
+    info:
+      path: Sources/Parachute/Info.plist
+      properties:
+        CFBundleName: Parachute
+        CFBundleDisplayName: Parachute
+        CFBundleIconFile: AppIcon
+        CFBundleIconName: AppIcon
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSUIElement: true
+        LSMinimumSystemVersion: "26.0"
+        NSMicrophoneUsageDescription: Parachute listens while a session is active so you can control your Mac by voice.
+        NSAppleEventsUsageDescription: Parachute uses AppleScript to perform actions in apps you ask it to control.
+        NSScreenCaptureUsageDescription: Parachute watches your screen during a session so it can see what it is doing.
+    configFiles:
+      Debug: Config/Signing.xcconfig
+      Release: Config/Signing.xcconfig
+    entitlements:
+      path: Sources/Parachute/Parachute.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+        com.apple.security.automation.apple-events: true
+        com.apple.security.device.audio-input: true
+    postBuildScripts:
+      - name: Bundle on-device model setup
+        basedOnDependencyAnalysis: false
+        script: |
+          # The app installs its local models with the same scripts as a source checkout.
+          dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/setup"
+          mkdir -p "$dest/scripts" "$dest/sidecars/d1"
+          cp "$SRCROOT/../scripts/setup-asr.sh" "$SRCROOT/../scripts/setup-d1.sh" "$dest/scripts/"
+          cp "$SRCROOT/../sidecars/d1/server.py" "$SRCROOT/../sidecars/d1/run.sh" "$dest/sidecars/d1/"
+          chmod +x "$dest/scripts/"*.sh "$dest/sidecars/d1/run.sh"
+      - name: Bundle on-device models
+        basedOnDependencyAnalysis: false
+        # Declared so Xcode re-signs the app whenever the folder is replaced or removed.
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/models
+        script: |
+          # Ships the models staged by scripts/stage-models.sh inside the app (APFS clones: instant,
+          # no extra space). PARACHUTE_BUNDLE_MODELS=0 builds a small app that offers downloads.
+          stage="$SRCROOT/../build/models-stage"
+          dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/models"
+          stamp="$TARGET_TEMP_DIR/bundled-models.stamp"
+          if [ "${PARACHUTE_BUNDLE_MODELS:-1}" != 1 ] || [ ! -f "$stage/asr/weights.bin" ] || [ ! -x "$stage/d1/python/bin/python3" ]; then
+            [ "${PARACHUTE_BUNDLE_MODELS:-1}" = 1 ] && echo "warning: on-device models are not staged (scripts/stage-models.sh); this build offers them as downloads"
+            rm -rf "$dest" "$stamp"
+            exit 0
+          fi
+          current="$(stat -f %m "$stage/asr" "$stage/asr/weights.bin" "$stage/d1" "$stage/d1/python" "$stage/d1/python/bin/python3" "$stage/d1/server.py" "$stage/d1/models/d1-2B-MLX-4bit" | tr '\n' ' ')${EXPANDED_CODE_SIGN_IDENTITY:-}"
+          if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$current" ] && [ -f "$dest/asr-nano-q8q4/weights.bin" ] && [ -x "$dest/d1/python/bin/python3" ]; then
+            exit 0
+          fi
+          rm -rf "$dest" "$stamp"
+          mkdir -p "$dest"
+          cp -cR "$stage/asr" "$dest/asr-nano-q8q4"
+          cp -cR "$stage/d1" "$dest/d1"
+          echo "$current" > "$stamp"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.parachute.Parachute
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ARCHS: arm64
+        ENABLE_USER_SCRIPT_SANDBOXING: NO

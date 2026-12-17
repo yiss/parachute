@@ -1,0 +1,12 @@
+// Code signing. The default signs to run locally (ad-hoc), which needs no Apple account.
+//
+// macOS ties Accessibility and Screen Recording permissions to the app's signature, and an
+// ad-hoc signature changes with every build. To keep permissions across rebuilds, sign with
+// your own team instead: copy Signing.local.xcconfig.example to Signing.local.xcconfig
+// (git-ignored) and set your team ID. A free Apple ID "Personal Team" works.
+
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+DEVELOPMENT_TEAM =
+
+#include? "Signing.local.xcconfig"
