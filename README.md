@@ -15,6 +15,8 @@ drags. Speech recognition and screen checks run on your Mac; decisions come from
 
 ## Demo
 
+[![Parachute finds a pancake recipe on YouTube and adds its ingredients to an Instacart cart](docs/media/demo-poster.jpg)](docs/media/demo.mp4)
+
 Finding a pancake recipe on YouTube and adding its ingredients to an Instacart cart. Real recording
 at 4× with DeepSeek-V4.1-Flash-1214; the request was sent as text.
 
