@@ -1,3 +1,5 @@
+<img alt="Parachute: use your computer at the speed of words." src="docs/media/cover.png">
+
 # Parachute
 
 A voice-controlled computer-use agent for macOS. Tap the right ⌘ key, say what you want, and
@@ -10,6 +12,11 @@ drags. Speech recognition and screen checks run on your Mac; decisions come from
 </picture>
 
 **Status:** early (0.1). No signed download yet; build and run it locally.
+
+## Demo
+
+Finding a pancake recipe on YouTube and adding its ingredients to an Instacart cart. Real recording
+at 4× with DeepSeek-V4.1-Flash-1214; the request was sent as text.
 
 ## Features
 
