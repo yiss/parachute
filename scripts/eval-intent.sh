@@ -12,7 +12,8 @@ for module in ParachuteKit ParachuteCore CoreTestKit; do
     sources+=("$bin/$module.build/${src##*/}.o")
   done < "$bin/$module.build/sources"
 done
-sources+=("$root/app/Sources/Parachute/System/Keychain.swift" "$root/app/Evals/CandidateStudy.swift" "$root/app/Evals/main.swift")
+sources+=("$root/app/Sources/Parachute/System/Keychain.swift" "$root/app/Sources/Parachute/Dev/DecisionCases.swift"
+  "$root/app/Evals/CandidateStudy.swift" "$root/app/Evals/main.swift")
 for src in "${sources[@]}" "$0"; do
   if [[ ! -x "$bin/intent-eval" || "$src" -nt "$bin/intent-eval" ]]; then
     swiftc -O -swift-version 6 -target arm64-apple-macosx26.0 -I "$bin/Modules" "${sources[@]}" -o "$bin/intent-eval"

@@ -7,6 +7,7 @@ enum Benchmark: String, CaseIterable {
     case canvas = "--benchmark-canvas"
     case grid = "--benchmark-2048"
     case wordle = "--benchmark-wordle"
+    case providers = "--benchmark-providers"
 
     @MainActor func run(in app: AppModel) async {
         defer { if CommandLine.arguments.contains("--quit-after-benchmark") { NSApp.terminate(nil) } }
@@ -19,6 +20,7 @@ enum Benchmark: String, CaseIterable {
         case .canvas: await app.benchmarkCanvas()
         case .grid: await app.benchmarkGrid()
         case .wordle: await app.benchmarkWordle()
+        case .providers: await app.benchmarkProviders()
         }
     }
 }

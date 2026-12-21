@@ -11,7 +11,8 @@ xcuserdata/
 # d1 sidecar (scripts/setup-d1.sh)
 sidecars/d1/.venv/
 sidecars/d1/models/
-sidecars/d1/__pycache__/
+# Python tests and benchmark reports
+__pycache__/
 
 # On-device models staged for bundling (scripts/stage-models.sh)
 /build/
