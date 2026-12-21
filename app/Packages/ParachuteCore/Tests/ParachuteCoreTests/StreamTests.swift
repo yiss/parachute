@@ -45,6 +45,28 @@ func summary(_ events: [LLMEvent]) -> [String] {
 }
 
 @Suite struct StreamAssemblerTests {
+    @Test func fireworksReportsTheServingModelAndNestedCacheCounts() throws {
+        let sse = """
+        data: {"model":"accounts/fireworks/models/deepseek-v4p1-flash-1214","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"click","arguments":"{\\"id\\":\\"a1\\"}"}}]}}]}
+
+        data: {"choices":[],"usage":{"prompt_tokens":4200,"prompt_tokens_details":{"cached_tokens":4096},"completion_tokens":19}}
+
+        data: [DONE]
+
+        """
+        let (turn, _) = try replay(Data(sse.utf8), chunkSize: 3)
+        #expect(turn.reportedModel == "accounts/fireworks/models/deepseek-v4p1-flash-1214")
+        #expect(turn.toolCalls.first?.name == "click")
+        #expect(turn.usage == Usage(promptTokens: 4200, completionTokens: 19, promptCacheHitTokens: 4096, promptCacheMissTokens: 104))
+    }
+
+    @Test func nativeCacheCountersTakePrecedence() throws {
+        let json = #"{"prompt_tokens":100,"prompt_cache_hit_tokens":80,"prompt_cache_miss_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}"#
+        let usage = try JSONDecoder().decode(Usage.self, from: Data(json.utf8))
+        #expect(usage.promptCacheHitTokens == 80)
+        #expect(usage.promptCacheMissTokens == 20)
+    }
+
     @Test func readOnlySummaryReachesTheUserExactlyOnce() {
         let answer = "Read the balance from the screen: $73 remaining."
         let done = ToolCall(index: 0, callID: "result", name: "done", args: .object(["summary": .string(answer)]), rawArgs: "{}")

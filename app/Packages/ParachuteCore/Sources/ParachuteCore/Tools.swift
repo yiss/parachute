@@ -27,7 +27,7 @@ public enum Tools {
         ("open_app", "Launch or activate an app.", #""name":{"type":"string"},\#(act)"#, ["name"]),
         ("open_url", "Go to a web address by typing it in the browser's address bar (current tab; `new_tab: true` only if the user asks), or open it in `app`.", #""url":{"type":"string"},"app":{"type":"string"},"new_tab":{"type":"boolean"},\#(act)"#, ["url"]),
         ("steps", "Several actions in one call, run in order: each starts once the previous one took effect; the rest are skipped if one fails, a dialog appears or an `expect` isn't met. Each item is an action tool's arguments plus `tool`, e.g. [{\"tool\":\"click\",\"id\":\"a12\"},{\"tool\":\"type_text\",\"text\":\"hi\",\"into\":\"a14\",\"submit\":true}]. A last item {\"tool\":\"done\",\"summary\":…} finishes the task if everything before it worked. Use it whenever you can predict more than one action.",
-         #""steps":{"type":"array","items":{"type":"object","properties":{"tool":{"type":"string","enum":["click","set_value","select","type_text","key","scroll","drag","open_app","open_url","done"]}},"required":["tool"]}}"#, ["steps"]),
+         "", ["steps"]), // Construct the item fields from the available actions in schema(names:).
         ("look", "Get a fresh full screenshot.", #""display":{"type":"integer"}"#, []),
         ("locate", "Find something the UI graph doesn't list (an icon, a control in a picture or video, a spot on a canvas) from a short description, e.g. \"the play icon\". Returns a v id to click, select or drag.", #""what":{"type":"string"}"#, ["what"]),
         ("read_page", "Text of the focused page/document, including off-screen parts. Optional query keeps only matching lines.", #""query":{"type":"string"}"#, []),
@@ -59,6 +59,25 @@ public enum Tools {
     {"type":"function","function":{"name":"done","description":"Finish after checking the screenshot.","parameters":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}}]
     """#
 
+    /// Some providers constrain generation to declared fields, even in nested objects.
+    /// Keep the discriminator first, followed by the same arguments as the individual tools.
+    /// Step and batchIssue still validate the combination before any action can run.
+    private static func batchProperties(names: Set<String>) -> String {
+        let allowed = stepTools.intersection(names)
+        let actions = defs.filter { (allowed.isEmpty ? stepTools : allowed).contains($0.0) }
+        var fields: [String: JSONValue] = [:]
+        for (_, _, properties, _) in actions {
+            guard case .object(let args) = JSONValue.parse("{" + properties + "}") else {
+                preconditionFailure("Invalid action schema")
+            }
+            fields.merge(args) { first, _ in first }
+        }
+        let tools = JSON.array(actions.map { JSON.quote($0.0) })
+        let parameters = JSON.object([("tool", #"{"type":"string","enum":\#(tools)}"#)] +
+                                     fields.sorted { $0.key < $1.key }.map { ($0.key, $0.value.text) })
+        return #""steps":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":\#(parameters),"required":["tool"]}}"#
+    }
+
     /// Constrain a session to a subset of the same tools and argument types.
     public static func schema(names: Set<String>) -> String {
         JSON.array(defs.filter { names.contains($0.0) }.map { name, description, properties, required in
@@ -66,7 +85,7 @@ public enum Tools {
             if let description { function.append(("description", JSON.quote(description))) }
             function.append(("parameters", JSON.object([
                 ("type", JSON.quote("object")),
-                ("properties", "{" + properties + "}"),
+                ("properties", "{" + (name == "steps" ? batchProperties(names: names) : properties) + "}"),
                 ("required", JSON.array(required.map(JSON.quote))),
             ])))
             return JSON.object([("type", JSON.quote("function")), ("function", JSON.object(function))])

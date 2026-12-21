@@ -83,7 +83,7 @@ final class ModelSetup {
             let seen: Bool = if let v = model?.vision { v } else { try await llm.acceptsImages() }
             if !Task.isCancelled { vision = seen; status = .connected }
         } catch {
-            if !Task.isCancelled { status = .failed(Self.explain(error)) }
+            if !Task.isCancelled { status = .failed(Self.explain(error, provider: provider, modelID: modelID)) }
         }
     }
 
@@ -91,8 +91,11 @@ final class ModelSetup {
         ModelSettings.save(provider: current, apiKey: apiKey, model: modelID, baseURL: baseURL, vision: vision, slot: slot)
     }
 
-    static func explain(_ error: Error) -> String {
+    static func explain(_ error: Error, provider: Provider? = nil, modelID: String = "") -> String {
         if case let LLMError.api(status, body) = error {
+            if status == 403, provider == .fireworks, modelID != "auto" {
+                return "Fireworks denied access to this model. Check your plan or select Nexus Auto."
+            }
             switch status {
             case 401, 403: return "The key was rejected"
             case 402: return "No credit left on this account"

@@ -85,8 +85,16 @@ public struct Usage: Sendable, Equatable, Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         promptTokens = try c.decodeIfPresent(Int.self, forKey: .promptTokens) ?? 0
         completionTokens = try c.decodeIfPresent(Int.self, forKey: .completionTokens) ?? 0
-        promptCacheHitTokens = try c.decodeIfPresent(Int.self, forKey: .promptCacheHitTokens) ?? 0
-        promptCacheMissTokens = try c.decodeIfPresent(Int.self, forKey: .promptCacheMissTokens) ?? 0
+        // Fireworks and other OpenAI-compatible services report cache hits inside
+        // prompt_tokens_details. Preserve unknown cache statistics when neither is present.
+        enum Details: String, CodingKey { case prompt = "prompt_tokens_details", cached = "cached_tokens" }
+        let usage = try decoder.container(keyedBy: Details.self)
+        let details = try? usage.nestedContainer(keyedBy: Details.self, forKey: .prompt)
+        let hits = try c.decodeIfPresent(Int.self, forKey: .promptCacheHitTokens)
+            ?? details?.decodeIfPresent(Int.self, forKey: .cached)
+        promptCacheHitTokens = hits ?? 0
+        let misses = try c.decodeIfPresent(Int.self, forKey: .promptCacheMissTokens)
+        promptCacheMissTokens = misses ?? (hits == nil ? 0 : max(0, promptTokens - promptCacheHitTokens))
     }
 }
 

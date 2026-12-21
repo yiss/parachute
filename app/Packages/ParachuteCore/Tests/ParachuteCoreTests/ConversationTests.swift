@@ -233,6 +233,23 @@ private func turn(_ ids: [String]) -> AssistantTurn {
         #expect(Prompt.renderAX(snap, withFrames: true).contains("a1 Button \"New Tab\" @10,20 30x40"))
     }
 
+    @Test func scopedBatchDeclaresTheAvailableActionFields() throws {
+        let names: Set<String> = ["click", "drag", "type_text", "steps", "done"]
+        let text = Tools.schema(names: names)
+        #expect(text == Tools.schema(names: names))
+        guard case .array(let tools) = JSONValue.parse(text),
+              let batch = tools.first(where: { $0["function"]?["name"]?.stringValue == "steps" }),
+              let items = batch["function"]?["parameters"]?["properties"]?["steps"]?["items"],
+              let fields = items["properties"] else { Issue.record("Missing batch schema"); return }
+        #expect(fields["tool"]?["enum"] == .array([.string("click"), .string("type_text"), .string("drag"), .string("done")]))
+        #expect(fields["combo"] == nil)
+        #expect(fields["url"] == nil)
+        for item in tools where item["function"]?["name"]?.stringValue != "steps" {
+            guard case .object(let direct) = item["function"]?["parameters"]?["properties"] else { Issue.record("Malformed tool"); continue }
+            for (name, field) in direct { #expect(fields[name] == field) }
+        }
+    }
+
     @Test func schemaIsValidAndComplete() throws {
         let tools = try #require(JSONSerialization.jsonObject(with: Data(Tools.json.utf8)) as? [[String: Any]])
         let names = tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }

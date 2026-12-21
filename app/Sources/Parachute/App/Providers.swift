@@ -17,13 +17,18 @@ struct CatalogModel: Identifiable, Hashable, Sendable {
     var released = ""
 
     /// The lab behind a routed model ("anthropic/claude-…" on OpenRouter), for its logo.
-    var lab: String? { id.contains("/") ? String(id.split(separator: "/")[0]).trimmingCharacters(in: CharacterSet(charactersIn: "~")) : nil }
+    var lab: String? {
+        if id.hasPrefix("accounts/fireworks/") {
+            return id.split(separator: "/").last?.hasPrefix("deepseek-") == true ? "deepseek" : nil
+        }
+        guard id.contains("/"), let first = id.split(separator: "/").first else { return nil }
+        return String(first).trimmingCharacters(in: CharacterSet(charactersIn: "~"))
+    }
     /// Takes images and calls tools: can drive a computer.
     var usable: Bool { vision != false && tools != false }
 }
 
-/// An LLM provider. All speak the OpenAI chat-completions protocol; DeepSeek also has a Files
-/// API and prompt-cache accounting that make it the fastest.
+/// All providers speak the OpenAI chat-completions protocol. Direct DeepSeek also supports file IDs.
 struct Provider: Identifiable, Hashable, Sendable {
     let id: String
     let name: String
@@ -45,7 +50,8 @@ struct Provider: Identifiable, Hashable, Sendable {
 
     var blurb: String {
         switch id {
-        case "deepseek": "Recommended. Trained for computer use, and the fastest here: screen images are uploaded once and the conversation is cached."
+        case "deepseek": "Connect directly to DeepSeek. Parachute can reuse uploaded screen images across turns."
+        case "fireworks-ai": "Nexus Auto chooses a model each turn. Select DeepSeek V4.1 Flash 1214 to pin the model if your account allows it."
         case "openrouter": "Hundreds of models from many labs with one key."
         case "custom": "Any OpenAI-compatible endpoint: LM Studio, Ollama, vLLM or your own gateway."
         default: isLocal ? "Runs on this Mac." : "Uses your \(name) API key."
@@ -54,10 +60,33 @@ struct Provider: Identifiable, Hashable, Sendable {
 
     static let custom = Provider(id: "custom", name: "Custom endpoint", baseURL: "http://localhost:1234/v1")
 
+    static let deepseek = Provider(id: "deepseek", name: "DeepSeek", baseURL: LLMConfig.defaultBaseURL.absoluteString,
+                                   env: ["DEEPSEEK_API_KEY"], models: [
+        CatalogModel(id: LLMConfig.defaultModel, name: "DeepSeek V4.1 Flash 1214", vision: true, tools: true, reasoning: true)
+    ])
+    static let fireworksFlash = "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+    static let fireworksUltra = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    // Keep the models.dev ID so existing Keychain items and saved model choices keep working.
+    static let fireworks = Provider(id: "fireworks-ai", name: "Fireworks (Nexus)", baseURL: "https://api.fireworks.ai/inference/v1",
+                                    env: ["FIREWORKS_API_KEY"], doc: URL(string: "https://docs.fireworks.ai/nexus"), models: [
+        CatalogModel(id: "auto", name: "Nexus Auto", tools: true),
+        CatalogModel(id: fireworksFlash, name: "DeepSeek V4.1 Flash 1214", vision: true, tools: true, reasoning: true, context: 1_048_576),
+        CatalogModel(id: fireworksUltra, name: "DeepSeek V4.1 Flash 1214 Ultra-fast", vision: true, tools: true, reasoning: true, context: 1_048_576)
+    ])
+
+    /// Keep Auto and the pinned 1214 routes available even when the catalog is incomplete.
+    /// The catalog supplies extra models and prices, never the endpoint for this API key.
+    static func fireworksCatalog(_ models: [CatalogModel]) -> Provider {
+        var provider = fireworks
+        let pinned = Set(provider.models.map(\.id))
+        provider.models = provider.models.map { entry in models.first { $0.id == entry.id } ?? entry }
+        provider.models += models.filter { !pinned.contains($0.id) }
+        return provider
+    }
+
     /// Before the catalog has loaded (first launch offline).
     static let fallback: [Provider] = [
-        Provider(id: "deepseek", name: "DeepSeek", baseURL: "https://api.deepseek.com", env: ["DEEPSEEK_API_KEY"],
-                 models: [CatalogModel(id: "deepseek-flash", name: "DeepSeek V4.1 Flash", vision: true, tools: true)]),
+        deepseek, fireworks,
         Provider(id: "openrouter", name: "OpenRouter", baseURL: "https://openrouter.ai/api/v1", env: ["OPENROUTER_API_KEY"]),
         Provider(id: "openai", name: "OpenAI", baseURL: "https://api.openai.com/v1", env: ["OPENAI_API_KEY"]),
     ]
@@ -79,6 +108,7 @@ struct Provider: Identifiable, Hashable, Sendable {
 
     static let keyPages: [String: String] = [
         "deepseek": "https://platform.deepseek.com/api_keys",
+        "fireworks-ai": "https://nexus.fireworks.ai",
         "openrouter": "https://openrouter.ai/keys",
         "openai": "https://platform.openai.com/api-keys",
         "anthropic": "https://console.anthropic.com/settings/keys",
@@ -89,7 +119,7 @@ struct Provider: Identifiable, Hashable, Sendable {
     ]
 
     /// Shown first, in this order; the rest alphabetically.
-    static let featured = ["deepseek", "openrouter", "openai", "anthropic", "google", "xai", "mistral"]
+    static let featured = ["deepseek", "fireworks-ai", "openrouter", "openai", "anthropic", "google", "xai", "mistral"]
 }
 
 // MARK: - Catalog
@@ -144,17 +174,20 @@ final class ModelCatalog {
         await Task.detached(priority: .utility) { () -> [Provider]? in
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else { return nil }
             var out: [Provider] = []
+            var fireworks: [CatalogModel] = []
             for (key, p) in root {
                 let id = p["id"] as? String ?? key
-                guard let base = (p["api"] as? String) ?? Provider.knownEndpoints[id],
-                      let models = p["models"] as? [String: [String: Any]] else { continue }
+                guard let models = p["models"] as? [String: [String: Any]] else { continue }
                 let list = models.values.compactMap(model).filter { $0.usable && !$0.deprecated }
                     .sorted { $0.released != $1.released ? $0.released > $1.released : $0.name < $1.name }
-                guard !list.isEmpty else { continue }
+                if id == Provider.fireworks.id { fireworks = list; continue }
+                guard !list.isEmpty, let base = (p["api"] as? String) ?? Provider.knownEndpoints[id] else { continue }
                 out.append(Provider(id: id, name: p["name"] as? String ?? id, baseURL: base,
                                     env: p["env"] as? [String] ?? [],
                                     doc: (p["doc"] as? String).flatMap(URL.init(string:)), models: list))
             }
+            guard !out.isEmpty || !fireworks.isEmpty else { return nil }
+            out.append(Provider.fireworksCatalog(fireworks))
             return out.sorted { a, b in
                 let ia = Provider.featured.firstIndex(of: a.id) ?? .max, ib = Provider.featured.firstIndex(of: b.id) ?? .max
                 return ia != ib ? ia < ib : a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
@@ -312,8 +345,9 @@ enum ModelSettings {
                           model: model ?? self.model(for: p, slot: slot), thinking: slot == .agent ? thinking : .off)
         c.dialect = p.dialect
         c.supportsImages = model == nil ? vision(for: p, slot: slot) : true
-        // Local reasoning models (Ollama, LM Studio) think by default; Parachute needs speed.
-        if p.isCustom || p.isLocal { c.reasoningOff = "none" }
+        // Local reasoning models (Ollama, LM Studio) and Fireworks' DeepSeek think by default;
+        // Parachute needs speed.
+        if p.isCustom || p.isLocal || p.id == "fireworks-ai" { c.reasoningOff = "none" }
         if p.id == "openrouter" {
             c.extraHeaders = ["HTTP-Referer": "https://github.com/yiss/parachute", "X-Title": "Parachute"]
         }
