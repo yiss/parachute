@@ -8,20 +8,29 @@ public final class KeyframeStore: @unchecked Sendable {
     private var latestFullByDisplay: [DisplayID: Keyframe] = [:]
     private var latestByDisplay: [DisplayID: Keyframe] = [:]
     private let history: Int
+    private var discardedThrough: UInt64 = 0
 
     init(history: Int) {
         self.history = max(1, history)
     }
 
-    func insert(_ kf: Keyframe) {
-        cond.lock()
+    func discard(through id: UInt64) {
+        cond.lock(); defer { cond.unlock() }
+        discardedThrough = id
+        frames.removeAll(); latestFullByDisplay = [:]; latestByDisplay = [:]
+        cond.broadcast()
+    }
+
+    func insert(_ kf: Keyframe) -> Bool {
+        cond.lock(); defer { cond.unlock() }
+        guard kf.id > discardedThrough else { return false }
         if kf.full { latestFullByDisplay[kf.display] = kf }
         latestByDisplay[kf.display] = kf
         let pos = (frames.lastIndex { $0.id < kf.id }).map { $0 + 1 } ?? 0
         frames.insert(kf, at: pos)
         if frames.count > history { frames.removeFirst(frames.count - history) }
         cond.broadcast()
-        cond.unlock()
+        return true
     }
 
     /// A keyframe by id, if encoded and still in the history.
@@ -35,6 +44,7 @@ public final class KeyframeStore: @unchecked Sendable {
         let deadline = Date(timeIntervalSinceNow: timeout)
         cond.lock(); defer { cond.unlock() }
         while true {
+            if id <= discardedThrough { return nil }
             if let f = frames.last(where: { $0.id == id }) { return f }
             if !cond.wait(until: deadline) { return frames.last { $0.id == id } }
         }

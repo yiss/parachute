@@ -52,6 +52,8 @@ public struct Keyframe: Sendable {
     public let srcHeight: Int
     /// Crop mapping. Full frames have one region (label `*`) covering everything.
     public let regions: [AtlasRegion]
+    /// Actual changed tiles in buffer pixels before context padding; empty when too broad.
+    public internal(set) var damage: [CGRect] = []
     /// Compact text for the model's visual timeline.
     public let header: String
     /// Compose + encode time on the encoder queue (seconds).
@@ -95,6 +97,7 @@ private struct TileState {
 
 /// Result of comparing the latest frame with the last keyframe reference.
 struct KeyAnalysis {
+    var damage: [CGRect] = []
     /// Changed regions (non-live, non-caret), in pixels.
     var comps: [IRect] = []
     /// Live regions that differ from the reference.
@@ -130,6 +133,22 @@ final class DisplayState {
     var want: (reason: KeyframeReason, full: Bool)?
 
     private var tiles: [TileState]
+    private let epoch = UUID()
+    private var sequence: UInt64 = 0
+    private var revisions: [UInt64]
+    private var actionTarget: CGRect?
+
+    var tileSnapshot: TileSnapshot {
+        TileSnapshot(version: .init(epoch: epoch, sequence: sequence), grid: grid, stamps: revisions)
+    }
+
+    func lastChange(in rect: CGRect) -> Double {
+        var last = -Double.infinity
+        for t in tiles.indices where tiles[t].lastChange > last && grid.rect(t).cgRect.intersects(rect) {
+            last = tiles[t].lastChange
+        }
+        return last
+    }
 
     /// Regions that change continuously (video, animation), in pixels: live tiles merged per row.
     func liveRects() -> [CGRect] {
@@ -175,6 +194,7 @@ final class DisplayState {
         differ = (wantGPU ? GPUTileDiffer(grid: grid) : nil) ?? CPUTileDiffer(grid: grid)
         let n = grid.count
         tiles = Array(repeating: TileState(), count: n)
+        revisions = Array(repeating: 0, count: n)
         keySAD = Array(repeating: UInt32.max / 2, count: n)
         flags = Array(repeating: 0, count: n)
         dirtyMask = Array(repeating: 0, count: n)
@@ -201,6 +221,7 @@ final class DisplayState {
 
     func push(_ pb: CVPixelBuffer, time: Double, dirty: [CGRect], ctx: EngineContext, out: inout [VisionEvent]) {
         let ts = max(time, lastTime)
+        sequence &+= 1
         lastTime = ts
         defer { differ.endFrame() }
         guard let prev = latest else {
@@ -242,7 +263,11 @@ final class DisplayState {
             evaluate(ctx: ctx, now: ts, out: &out)
             return
         }
-        for t in changed { flags[Int(t)] |= fChanged }
+        for index in changed {
+            let t = Int(index)
+            revisions[t] = sequence
+            flags[t] |= fChanged
+        }
 
         // 3. Components.
         labeler.run(tilesX: grid.tilesX, tilesY: grid.tilesY, tiles: changed) { flags[$0] & fChanged != 0 }
@@ -252,7 +277,10 @@ final class DisplayState {
             let t = Int(t32)
             let small = labeler.comp(of: t).map { labeler.comps[$0].count <= 2 } ?? false
             let h = small ? differ.signature(tile: t) : 0
-            tiles[t].toggles = h != 0 && h == tiles[t].alt ? tiles[t].toggles + 1 : 0
+            let acted = action.map { ts >= $0.armed && !$0.sawChange } == true
+                && (actionTarget?.intersects(grid.rect(t).cgRect) ?? true)
+            if acted { tiles[t].caretAt = -.infinity }
+            tiles[t].toggles = !acted && h != 0 && h == tiles[t].alt ? tiles[t].toggles + 1 : 0
             tiles[t].alt = tiles[t].hash
             tiles[t].hash = h
         }
@@ -422,8 +450,9 @@ final class DisplayState {
 
     // MARK: Timers
 
-    func noteAction(time: Double) {
+    func noteAction(time: Double, target: CGRect?) {
         action = (time, false)
+        actionTarget = target
     }
 
     /// Live release, settle, action timeout, heartbeat, pending keyframe requests.
@@ -516,6 +545,7 @@ final class DisplayState {
                 let t = Int(t32)
                 guard let ci = labeler.comp(of: t) else { continue }
                 let s = tiles[t]
+                if !passLive, ka.damage.count <= 96 { ka.damage.append(grid.rect(t).cgRect) }
                 // Caret-only difference: the tile blinks and one of its two phases is what the
                 // keyframe shows.
                 let blinking = s.toggles > 0 || now - s.caretAt < caretMemory
@@ -639,9 +669,10 @@ final class DisplayState {
             differ.updateReference(from: latest, rects: rects, keySAD: &keySAD)
         }
         out.append(.keyframe(display: self.id, time: now, keyframeID: id, full: full))
-        let meta = Keyframe(id: id, display: self.id, time: now, full: full, reason: reason, jpeg: Data(),
+        var meta = Keyframe(id: id, display: self.id, time: now, full: full, reason: reason, jpeg: Data(),
                             width: layout.width, height: layout.height, srcWidth: grid.width, srcHeight: grid.height,
                             regions: regions, header: header, encodeDuration: 0)
+        if !full, !fromLive, ka.damage.count <= 96 { meta.damage = ka.damage }
         ctx.submit(PendingKeyframe(meta: meta, job: RenderJob(source: latest, layout: layout, src: src, labels: labels)))
         lastKey = now
         scrolls.removeAll()

@@ -250,6 +250,53 @@ func settleAfterActionEmitsSettledAndKeyframe(_ backend: VisionConfig.Backend) t
     #expect(count(e.tick(time: frame + 0.7)) { if case .settled = $0 { return true }; return false } == 1)
 }
 
+@Test func tileFreshnessSurvivesKeyframesAndBlinkSuppression() throws {
+    let e = engine(.cpu)
+    e.setActive(true)
+    var s = Synth(640, 480)
+    let display = CGRect(x: -320, y: 10, width: 320, height: 240)
+    _ = e.push(s, 1)
+    let old = try #require(e.observation(display: 1)?.tiles.version)
+    s.fill(330, 330, 8, 12, 0)
+    _ = e.push(s, 1.1)
+    _ = e.requestKeyframe(display: 1, full: true)
+    let first = try #require(e.observation(display: 1)?.tiles.version)
+    s.fill(330, 330, 8, 12, 220)
+    _ = e.push(s, 1.6)
+    let now = try #require(e.observation(display: 1)?.tiles)
+    let tile = CGRect(x: -160, y: 170, width: 16, height: 16)
+    #expect(now.changes(since: old, in: display, displayFrame: display) == [tile])
+    #expect(now.changes(since: first, in: display, displayFrame: display) == [tile])
+    #expect(now.changes(since: old, in: CGRect(x: -300, y: 10, width: 40, height: 40), displayFrame: display).isEmpty)
+    #expect(e.lastChange(display: 1, pixels: CGRect(x: 330, y: 330, width: 5, height: 5)) == 1.6)
+    e.removeDisplay(1)
+    _ = e.push(s, 2)
+    #expect(e.observation(display: 1)?.tiles.changes(since: first, in: display, displayFrame: display) == [display])
+}
+
+@Test func tinyActionTogglesAreNotCaretsAndOnlyArmOneDisplay() throws {
+    let e = engine(.cpu)
+    e.setActive(true)
+    var s = Synth(1440, 900)
+    _ = e.push(s, 0)
+    _ = e.push(s.buffer(), display: 2, time: 0, dirty: [])
+    let target = CGRect(x: 330, y: 330, width: 8, height: 12)
+    for i in 1...3 {
+        let t = Double(i)
+        e.noteAction(display: 1, time: t, target: target)
+        s.fill(330, 330, 8, 12, i == 2 ? 220 : 0)
+        let changes = e.push(s, t + 0.04)
+        #expect(count(changes) { if case .changed = $0 { true } else { false } } == 1)
+        let events = e.tick(time: t + 0.17)
+        #expect(events.contains(.settled(display: 1, time: t + 0.17)))
+        let id = try #require(keyframeIDs(events).first)
+        let frame = try #require(e.keyframe(id: id))
+        #expect(frame.damage == [CGRect(x: 320, y: 320, width: 32, height: 32)])
+        #expect(frame.regions[0].src.width > 32)
+        #expect(e.tick(time: t + 0.7).isEmpty)
+    }
+}
+
 @Test(arguments: [VisionConfig.Backend.cpu, .gpu])
 func bigChangeGivesFullKeyframeAndRequestsWork(_ backend: VisionConfig.Backend) throws {
     let e = engine(backend)
@@ -278,6 +325,20 @@ func bigChangeGivesFullKeyframeAndRequestsWork(_ backend: VisionConfig.Backend) 
     let kf = try #require(e.waitForKeyframe(id: id, timeout: 5))
     #expect(kf.width == 1280 && kf.height == 832)
     #expect(kf.header.hasPrefix("[f\(id) +0.00s d1 full 1280x832"), "\(kf.header)")
+}
+
+@Test func resetDropsInFlightFramesAcrossSessions() throws {
+    let e = VisionEngine()
+    e.setActive(true)
+    let s = Synth(640, 480)
+    let first = try #require(keyframeIDs(e.push(s, 0)).first)
+    e.resetSession()
+    #expect(e.observation(display: 1) == nil)
+    e.setActive(true)
+    let next = try #require(keyframeIDs(e.push(s, 2)).first)
+    #expect(next > first)
+    #expect(e.waitForKeyframe(id: next) != nil)
+    #expect(e.keyframe(id: first) == nil)
 }
 
 // MARK: Pure logic
@@ -341,6 +402,9 @@ func bigChangeGivesFullKeyframeAndRequestsWork(_ backend: VisionConfig.Backend) 
     for i in 0..<150 {  // 5 s at 30 fps → ~10 fps kept, trimmed to the last ~3 s (+ GOP)
         s.fill(20 + (i * 4) % 560, 200, 40, 40, UInt8(i % 200))
         _ = e.push(s, t)
+        // The real capture queue runs at 30 Hz. Advancing five virtual seconds in a few ms
+        // otherwise measures asynchronous frame dropping instead of clip trimming.
+        e.recorder(display: 1)?.waitForSubmission()
         t += frame
     }
     let rec = try #require(e.recorder(display: 1))

@@ -111,9 +111,15 @@ public final class ClipRecorder: @unchecked Sendable {
         }
     }
 
+    /// A synthetic clock can advance faster than the scaler. Wait until the offered buffer
+    /// has been submitted to VideoToolbox without forcing an encoder flush or a new GOP.
+    func waitForSubmission() {
+        queue.sync {}
+    }
+
     /// Wait for frames still being scaled or encoded.
     func flush() {
-        queue.sync {}
+        waitForSubmission()
         if let session { VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid) }
     }
 

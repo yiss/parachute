@@ -50,6 +50,14 @@ public final class VisionEngine: @unchecked Sendable {
 
     public var isActive: Bool { lock.withLock { active } }
 
+    /// End the capture session. Do not reuse IDs: the encoder may still finish older jobs.
+    public func resetSession() {
+        lock.withLock {
+            active = false; displays = []; recorders = [:]; queued = []; t0 = nil
+            store.discard(through: nextID)
+        }
+    }
+
     /// Start/stop a session. Activation schedules a full keyframe per display (taken at the next
     /// frame or tick) and resets the timeline clock (`+0.00s`).
     public func setActive(_ on: Bool) {
@@ -133,10 +141,21 @@ public final class VisionEngine: @unchecked Sendable {
     /// An agent action just happened (all displays if nil). When the UI has reacted and gone
     /// quiet, `.settled` is emitted with a keyframe of what changed; if nothing changes within
     /// `actionTimeout`, `.settled` is emitted alone.
-    public func noteAction(display: DisplayID?, time: Double) {
+    public func noteAction(display: DisplayID?, time: Double, target: CGRect? = nil) {
         lock.withLock {
-            for d in displays where display == nil || d.id == display { d.noteAction(time: time) }
+            for d in displays where display == nil || d.id == display { d.noteAction(time: time, target: target) }
         }
+    }
+
+    public func observation(display: DisplayID) -> ObservedFrame? {
+        lock.withLock {
+            guard let d = displays.first(where: { $0.id == display }), let pb = d.latest else { return nil }
+            return ObservedFrame(buffer: pb, tiles: d.tileSnapshot, time: d.lastTime)
+        }
+    }
+
+    public func lastChange(display: DisplayID, pixels: CGRect) -> Double? {
+        lock.withLock { displays.first(where: { $0.id == display })?.lastChange(in: pixels) }
     }
 
     /// Take a keyframe now from the latest frame (e.g. the model called `look()`). With
@@ -193,8 +212,7 @@ public final class VisionEngine: @unchecked Sendable {
             var kf = p.meta
             kf.jpeg = renderer.render(p.job)
             kf.encodeDuration = HostClock.now() - start
-            store.insert(kf)
-            cb?(kf)
+            if store.insert(kf) { cb?(kf) }
         }
         if config.encodeSynchronously {
             encodeQueue.sync(execute: work)
