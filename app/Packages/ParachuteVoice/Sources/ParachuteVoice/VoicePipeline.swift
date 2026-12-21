@@ -2,6 +2,8 @@ import Foundation
 
 enum PipelineEvent: Sendable {
     case speechStart
+    case resumed
+    case holdLimit
     case partial(String)
     case pause(String)
     case final(VoiceEngine.Utterance)
@@ -9,6 +11,48 @@ enum PipelineEvent: Sendable {
 }
 
 @inline(__always) func uptimeNanoseconds() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+
+/// Absolute end of the most recent non-quiet sample, including the part of the audio that
+/// hasn't filled a VAD block. This filter schedules work, never an endpoint or an action.
+struct HeldAudioTail {
+    private(set) var lastSound: Int?
+    static let minimum = 512 // 32 ms at 16 kHz
+    private(set) var quietPeak: Float = 0.001
+    private var backgroundPower: Double = 0
+    private var backgroundCount = 0
+
+    /// Estimate a low, steady noise floor only before speech starts. A transient or a noisy
+    /// room cannot raise the threshold beyond −48 dBFS. No calibration means the strict floor.
+    mutating func observeBackground(_ samples: [Float]) {
+        guard backgroundCount < 2048 else { return }
+        for sample in samples {
+            guard sample.isFinite, abs(sample) < 0.004 else {
+                backgroundCount = 0; backgroundPower = 0
+                return
+            }
+            backgroundCount += 1
+            backgroundPower += Double(sample * sample)
+            if backgroundCount == 2048 {
+                let rms = Float((backgroundPower / Double(backgroundCount)).squareRoot())
+                quietPeak = min(0.004, max(0.001, 2 * rms))
+                return
+            }
+        }
+    }
+
+    mutating func observe(_ samples: [Float], endingAt end: Int) {
+        if let i = samples.lastIndex(where: { !$0.isFinite || abs($0) > quietPeak }) {
+            lastSound = end - samples.count + i + 1
+        }
+    }
+
+    func canPrepare(start: Int, end: Int) -> Bool {
+        guard let lastSound else { return false }
+        return lastSound > start && end - lastSound >= Self.minimum
+    }
+
+    func coversSound(through key: Int) -> Bool { lastSound.map { $0 <= key } ?? false }
+}
 
 /// The processing core shared by the microphone and external (file / replay) sources. Everything runs on `queue`;
 /// GPU work goes to the ASR worker's queue and its results come back here.
@@ -58,6 +102,9 @@ final class VoicePipeline: @unchecked Sendable {
     private var lastASRDone: UInt64 = 0
     private var level: Float = 0
     private var running = false
+    private var manualEndpoint = false
+    private var heldTail = HeldAudioTail()
+    private var preparesHold: Bool { manualEndpoint && config.prepareHeldTranscript && !asr.isRemote }
     private var inputPump: (() -> [Float])?
     private var pumpTimer: DispatchSourceTimer?
 
@@ -80,7 +127,9 @@ final class VoicePipeline: @unchecked Sendable {
 
     // MARK: control (call from any thread)
 
-    func start() { queue.async { self.resetLocked(); self.running = true } }
+    func start(manualEndpoint: Bool) {
+        queue.async { self.resetLocked(); self.manualEndpoint = manualEndpoint; self.running = true }
+    }
 
     /// With `flush`, an utterance in progress is finalized first; a final already being transcribed is always delivered.
     func stop(flush: Bool) {
@@ -122,9 +171,10 @@ final class VoicePipeline: @unchecked Sendable {
         if !samples.isEmpty { ingest(samples) }
     }
 
-    func commit() {
+    func commit(ifPausedOn text: String? = nil) {
         queue.async {
             self.pump()
+            if let text, self.prefinal?.text != text { return }
             if case .speech = self.state { self.finalize(.commit) }
         }
     }
@@ -140,6 +190,7 @@ final class VoicePipeline: @unchecked Sendable {
         silenceStart = nil
         prefinal = nil
         awaiting = nil
+        heldTail = HeldAudioTail()
         vad.reset()
     }
 
@@ -148,14 +199,27 @@ final class VoicePipeline: @unchecked Sendable {
         pending.append(contentsOf: samples)
         drainTime = uptimeNanoseconds()
         drainEnd = total + pending.count
+        if preparesHold {
+            if case .idle = state { heldTail.observeBackground(samples) }
+            heldTail.observe(samples, endingAt: drainEnd)
+            if let draft = prefinal, !heldTail.coversSound(through: draft.key) {
+                prefinal = nil
+                emit(.resumed)
+            }
+        }
         var offset = 0
-        while pending.count - offset >= chunk {
+        while running && pending.count - offset >= chunk {
             pending.withUnsafeBufferPointer { buf in
                 processChunk(UnsafeBufferPointer(rebasing: buf[offset..<(offset + chunk)]))
             }
             offset += chunk
         }
         if offset > 0 { pending.removeFirst(offset) }
+        if preparesHold, case .speech = state, prefinal == nil, inFlight == 0,
+           heldTail.canPrepare(start: segmentStart, end: drainEnd) {
+            prefinal = (drainEnd, nil, 0)
+            schedule(.prefinal, audio: segment + pending, key: drainEnd)
+        }
     }
 
     /// Estimated uptime at which absolute sample `s` arrived.
@@ -193,23 +257,45 @@ final class VoicePipeline: @unchecked Sendable {
         case .speech:
             segment.append(contentsOf: buf)
             if prob >= threshold {
-                if silenceStart != nil { silenceStart = nil; prefinal = nil }
+                if silenceStart != nil {
+                    if prefinal != nil { emit(.resumed) }
+                    silenceStart = nil; prefinal = nil
+                }
             } else if prob < negThreshold, silenceStart == nil {
                 silenceStart = chunkStart
                 speechEndTime = arrival(of: chunkStart)
             }
             let silence = silenceStart.map { total - $0 } ?? 0
-            if silence >= endSilenceSamples {
+            if !manualEndpoint && silence >= endSilenceSamples {
                 finalize(.silence)
                 return
             }
             if total - segmentStart >= maxSegmentSamples {
+                if manualEndpoint {
+                    // A truncated hold must never become a command, even with remote speech.
+                    running = false
+                    // processChunk borrows `pending` through an unsafe buffer. Leave that array
+                    // alone until ingest returns; stop/start will reset the complete pipeline.
+                    segmentID += 1
+                    state = .idle
+                    prefinal = nil
+                    awaiting = nil
+                    segment.removeAll(keepingCapacity: true)
+                    emit(.holdLimit)
+                    return
+                }
                 let stillSpeaking = silenceStart == nil
                 finalize(.maxLength)
                 if stillSpeaking { beginSegment(onset: total, preroll: false) }
                 return
             }
+            if manualEndpoint && asr.isRemote { return } // One request on release, never a partial upload.
+            if preparesHold && (prefinal != nil || heldTail.canPrepare(start: segmentStart, end: drainEnd)) {
+                // Give the speculative final priority over another partial on the serial ASR queue.
+                return
+            }
             if let s = silenceStart, silence >= tailSamples {
+                if preparesHold { return }
                 let key = s + tailSamples
                 if prefinal?.key != key {
                     prefinal = (key, nil, 0)
@@ -252,16 +338,29 @@ final class VoicePipeline: @unchecked Sendable {
     private func finalize(_ reason: VoiceEngine.Utterance.Reason) {
         let now = uptimeNanoseconds()
         let end: Int
-        if let s = silenceStart, total - s >= tailSamples { end = s + tailSamples } else { end = total }
+        if manualEndpoint {
+            if preparesHold, let draft = prefinal, heldTail.coversSound(through: draft.key) { end = draft.key }
+            else { end = total + pending.count }
+        } else if let s = silenceStart, total - s >= tailSamples { end = s + tailSamples } else { end = total }
+        // A short hold can end before Silero declares silence. Include the quiet interval in
+        // the latency trace instead of treating key-up as the last spoken sample.
+        let speechEnd: UInt64
+        if preparesHold, heldTail.canPrepare(start: segmentStart, end: drainEnd), let sample = heldTail.lastSound {
+            speechEnd = arrival(of: sample)
+        } else {
+            speechEnd = silenceStart != nil ? speechEndTime : now
+        }
         let pf = PendingFinal(segment: segmentID, key: end, reason: reason,
-                              speechEnd: silenceStart != nil ? speechEndTime : now, endpoint: now,
+                              speechEnd: speechEnd, endpoint: now,
                               audioSamples: end - segmentStart)
         if let p = prefinal, p.key == end {
             if let text = p.text { emitFinal(pf, text: text, seconds: p.seconds, reused: true) }
             else { awaiting = pf }  // the speculative pass is still running; it completes this final
         } else {
             awaiting = pf
-            schedule(.final, audio: audio(upTo: end), key: end)
+            // Key-up can arrive between VAD blocks. Preserve the last syllable, including an
+            // audible correction shorter than 32 ms that invalidated a prepared transcript.
+            schedule(.final, audio: manualEndpoint ? segment + pending : audio(upTo: end), key: end)
         }
         state = .idle
         segment.removeAll(keepingCapacity: true)

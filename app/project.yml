@@ -94,13 +94,16 @@ targets:
             exit 0
           fi
           current="$(stat -f %m "$stage/asr" "$stage/asr/weights.bin" "$stage/d1" "$stage/d1/python" "$stage/d1/python/bin/python3" "$stage/d1/server.py" "$stage/d1/models/d1-2B-MLX-4bit" | tr '\n' ' ')${EXPANDED_CODE_SIGN_IDENTITY:-}"
+          server="$SRCROOT/../sidecars/d1/server.py"
           if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$current" ] && [ -f "$dest/asr-nano-q8q4/weights.bin" ] && [ -x "$dest/d1/python/bin/python3" ]; then
+            if ! cmp -s "$server" "$dest/d1/server.py"; then cp "$server" "$dest/d1/server.py" || exit 1; fi
             exit 0
           fi
           rm -rf "$dest" "$stamp"
           mkdir -p "$dest"
           cp -cR "$stage/asr" "$dest/asr-nano-q8q4"
           cp -cR "$stage/d1" "$dest/d1"
+          cp "$server" "$dest/d1/server.py" || exit 1
           echo "$current" > "$stamp"
     settings:
       base:

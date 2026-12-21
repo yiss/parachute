@@ -10,7 +10,7 @@ Unlike llama.cpp, every d1 question type works here: noul, choice (incl. `multip
 number, date, box and boxes. Responses add `timings` (server-side milliseconds).
 
 The model lives on one worker thread (MLX streams are per thread); HTTP threads decode the JPEGs in
-parallel and queue jobs to it, so requests run one at a time in arrival order.
+parallel and queue jobs to it. Speech checks take priority over pending image jobs.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import base64
 import binascii
 import hashlib
 import io
+import itertools
 import json
 import os
 import queue
@@ -40,11 +41,12 @@ class BadRequest(ValueError):
 
 
 class Engine:
-    """Owns the model on a single worker thread and runs jobs in FIFO order."""
+    """One non-preemptible worker, FIFO within each priority."""
 
     def __init__(self, model: str, warmup: bool = True, cache_mb: int = 512, feature_cache: int = 8):
         self.model_id = model
-        self.jobs: queue.Queue = queue.Queue()
+        self.jobs = queue.PriorityQueue()
+        self.sequence = itertools.count()
         self.ready = threading.Event()
         self.failed: BaseException | None = None
         self.load_s = 0.0
@@ -104,7 +106,7 @@ class Engine:
         self.ready.set()
         print(f"d1: {self.model_id} ready in {self.load_s:.2f}s", file=sys.stderr, flush=True)
         while True:
-            fut, fn = self.jobs.get()
+            _, _, fut, fn = self.jobs.get()
             if not fut.set_running_or_notify_cancel():
                 continue
             try:
@@ -143,7 +145,8 @@ class Engine:
             }
             return out
 
-        self.jobs.put((fut, job))
+        priority = 0 if not media and "command_complete" in questions else 1
+        self.jobs.put((priority, next(self.sequence), fut, job))
         return fut.result()
 
 

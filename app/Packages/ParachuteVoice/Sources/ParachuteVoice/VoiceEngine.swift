@@ -27,6 +27,9 @@ public final class VoiceEngine {
         /// Audio kept after the end of speech, and the silence after which `onPause` fires and the final is
         /// transcribed speculatively.
         public var tailPadding = 0.15
+        /// For local push-to-talk only: prepare a transcript during a quiet tail. Release is
+        /// still required. Any new audible sample invalidates the prepared transcript.
+        public var prepareHeldTranscript = true
         /// Audio kept before the detected onset.
         public var preRoll = 0.3
         /// Longest segment; a longer utterance is split into several finals. Up to 30 s stays a single GPU pass.
@@ -69,7 +72,7 @@ public final class VoiceEngine {
         public let asrSeconds: Double
         /// True when the text came from the speculative pass started at `tailPadding` of silence.
         public let reusedPrefinal: Bool
-        /// `DispatchTime` uptime (ns): when the last speech audio arrived (VAD), when the endpoint was decided, and
+        /// `DispatchTime` uptime (ns): estimated last speech sample (VAD or held audio tail), when the endpoint was decided, and
         /// when the text was ready (before the hop to the main actor).
         public let speechEndUptime: UInt64
         public let endpointUptime: UInt64
@@ -98,6 +101,8 @@ public final class VoiceEngine {
         .appendingPathComponent("Parachute/models/asr-nano-q8q4", isDirectory: true)
 
     public var onSpeechStart: (() -> Void)?
+    public var onResume: (() -> Void)?
+    public var onHoldLimit: (() -> Void)?
     public var onPartial: ((String) -> Void)?
     public var onPause: ((String) -> Void)?
     public var onFinal: ((String) -> Void)?
@@ -140,8 +145,11 @@ public final class VoiceEngine {
     /// GPU memory currently allocated by the ASR engine, in bytes.
     public var gpuMemoryBytes: Int { asr.gpuAllocatedBytes }
 
-    /// Starts listening. `.microphone` needs microphone permission; `.external` processes what you pass to `feed`.
-    public func start(source: Source = .microphone) throws {
+    private var manualEndpoint = false
+
+    /// `.external` processes samples from `feed`. Manual sessions keep pauses within one
+    /// utterance until commit or stop, subject to the configured maximum segment duration.
+    public func start(source: Source = .microphone, manualEndpoint: Bool = false) throws {
         guard !isRunning else { return }
         if source == .microphone {
             guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
@@ -155,7 +163,8 @@ public final class VoiceEngine {
             self.capture = capture
             pipeline.setInputPump { capture.pull() }
         }
-        pipeline.start()
+        self.manualEndpoint = manualEndpoint
+        pipeline.start(manualEndpoint: manualEndpoint)
         self.source = source
         isRunning = true
     }
@@ -174,6 +183,8 @@ public final class VoiceEngine {
 
     /// Ends the current utterance now and delivers its final (instantly if `onPause` already fired).
     public func commit() { pipeline.commit() }
+    /// Recheck after pumping pending audio, in case the speaker resumed while a check ran.
+    public func commit(ifPausedOn text: String) { pipeline.commit(ifPausedOn: text) }
 
     /// Feeds 16 kHz mono samples in [-1, 1) when started with `.external`. Callable from any thread.
     nonisolated public func feed(_ samples: [Float]) { pipeline.feed(samples) }
@@ -186,15 +197,33 @@ public final class VoiceEngine {
         }
     }
 
+    /// Exercise the real microphone and resampler without attaching speech recognition,
+    /// storing audio or requesting permission. Only a frame count leaves the capture layer.
+    @_spi(Diagnostics) public static func checkMicrophone() async throws -> Int {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw VoiceError.microphoneNotAuthorized }
+        let capture = AudioCapture()
+        try capture.start(voiceProcessing: true)
+        defer { capture.stop() }
+        var count = 0
+        for _ in 0..<20 {
+            try await Task.sleep(for: .milliseconds(50))
+            count += capture.pull().count
+            if count >= 3200 { break }
+        }
+        return count
+    }
+
     private func restartMicrophone() {
         guard isRunning, source == .microphone else { return }
-        stop()
-        try? start(source: .microphone)
+        stop(discardingUtterance: manualEndpoint)
+        try? start(source: .microphone, manualEndpoint: manualEndpoint)
     }
 
     fileprivate func deliver(_ event: PipelineEvent) {
         switch event {
         case .speechStart: onSpeechStart?()
+        case .resumed: onResume?()
+        case .holdLimit: onHoldLimit?()
         case .partial(let text): onPartial?(text)
         case .pause(let text): onPause?(text)
         case .final(let u):

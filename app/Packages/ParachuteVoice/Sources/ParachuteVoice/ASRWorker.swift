@@ -1,5 +1,6 @@
 @preconcurrency import CohereMetal
 import Foundation
+import Synchronization
 
 /// Runs every transcription on one serial, user-interactive queue: on the GPU with the cohere-metal
 /// `Engine` (which handles one transcription at a time), or through a cloud API. Partials, finals and
@@ -78,15 +79,15 @@ final class RemoteTranscriber: @unchecked Sendable {
         request.httpBody = body
 
         let done = DispatchSemaphore(value: 0)
-        var text = ""
+        let text = Mutex("")
         session.dataTask(with: request) { data, response, _ in
             defer { done.signal() }
             guard (response as? HTTPURLResponse)?.statusCode == 200, let data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-            text = json["text"] as? String ?? ""
+            text.withLock { $0 = json["text"] as? String ?? "" }
         }.resume()
         done.wait()
-        return text
+        return text.withLock { $0 }
     }
 
     /// 16 kHz mono float samples as a 16-bit PCM WAV file.
