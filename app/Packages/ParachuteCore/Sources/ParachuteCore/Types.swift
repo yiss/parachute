@@ -145,6 +145,7 @@ public struct Timings: Sendable, Equatable {
 
 /// The finished assistant turn. Append it with `Conversation.appendAssistant(_:)`.
 public struct AssistantTurn: Sendable, Equatable {
+    public var reportedModel: String?
     public var content: String = ""
     /// Present only when thinking was on; must be replayed in later requests.
     public var reasoningContent: String?
@@ -170,11 +171,33 @@ public struct AssistantTurn: Sendable, Equatable {
         }
     }
 
+    /// A truncated outer `steps` JSON object has no executable prefix. Keep the raw text
+    /// out of the next prompt so the model doesn't copy a long malformed response again.
+    public var onlyInvalidBatches: Bool {
+        !toolCalls.isEmpty && toolCalls.allSatisfy { call in
+            guard call.name == "steps" else { return false }
+            guard case let .array(items)? = call.args["steps"] else { return true }
+            return items.isEmpty
+        }
+    }
+
     /// Plain content the model wrote instead of calling `say` (it occasionally answers a question
     /// that way). Show it as a bubble when non-nil.
     public var unspokenContent: String? {
         let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
         return !text.isEmpty && !toolCalls.contains { $0.name == "say" } ? text : nil
+    }
+
+    /// Some models answer a direct question via the normally silent completion tool.
+    /// The caller checks that the run has made no changes and has not already answered.
+    public func answerInSummary(for request: String) -> String? {
+        guard unspokenContent == nil, toolCalls.count == 1, let call = toolCalls.first,
+              case .done(_, let summary)? = try? Step(call) else { return nil }
+        let question = request.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ["what ", "what's ", "what’s ", "how many ", "how much ", "which ", "who ", "when ", "where ", "tell me "]
+            .contains(where: question.hasPrefix) else { return nil }
+        let answer = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        return answer.isEmpty ? nil : answer
     }
 }
 

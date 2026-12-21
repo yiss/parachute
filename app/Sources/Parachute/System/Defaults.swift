@@ -11,6 +11,7 @@ enum Defaults {
         case hudLeft, hudTop, hudPanelX, hudPanelY
         // Behaviour
         case keepPointer, cursorSpeed, speakReplies, thinking, onboarded
+        case holdToCommand
         // On-device checks service
         case d1URL
     }

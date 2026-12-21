@@ -10,6 +10,13 @@ import Carbon.HIToolbox
 final class HotkeyMonitor {
     var onToggleSession: (() -> Void)?
     var onEscEsc: (() -> Void)?
+    var beginHold: (() -> Bool)?
+    var endHold: ((_ cancelled: Bool) -> Void)?
+    private var holding = false
+
+    func cancelHold() {
+        if holding { holding = false; endHold?(true) }
+    }
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
@@ -45,6 +52,7 @@ final class HotkeyMonitor {
     }
 
     func stop() {
+        cancelHold()
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         tap = nil
@@ -54,10 +62,24 @@ final class HotkeyMonitor {
     private func handle(type: CGEventType, event: CGEvent) {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            cancelHold()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
         case .flagsChanged:
             if event.getIntegerValueField(.eventSourceUserData) == Executor.marker { return }
             let code = event.getIntegerValueField(.keyboardEventKeycode)
+            if code == Int64(kVK_RightOption) {
+                rightCommandDown = nil
+                if holding {
+                    holding = false
+                    endHold?(event.flags.contains(.maskAlternate))
+                } else if event.flags.contains(.maskAlternate),
+                          event.flags.isDisjoint(with: [.maskCommand, .maskControl, .maskShift, .maskSecondaryFn]),
+                          !CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_Option)) {
+                    holding = beginHold?() == true
+                }
+                return
+            }
+            cancelHold()
             let others: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskSecondaryFn, .maskAlphaShift]
             if code == Int64(kVK_RightCommand) {
                 if event.flags.contains(.maskCommand) {
@@ -78,6 +100,7 @@ final class HotkeyMonitor {
             rightCommandDown = nil
             // Ignore Parachute's own synthetic keystrokes.
             if event.getIntegerValueField(.eventSourceUserData) == Executor.marker { return }
+            cancelHold()
             let code = event.getIntegerValueField(.keyboardEventKeycode)
             if code == Int64(kVK_Escape), event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                 if let last = lastEsc, Date.now.timeIntervalSince(last) < 0.5 {
@@ -88,6 +111,7 @@ final class HotkeyMonitor {
                 }
             }
         default:
+            if event.getIntegerValueField(.eventSourceUserData) != Executor.marker { cancelHold() }
             // A click or scroll while ⌘ is held is a ⌘-click, not a tap.
             rightCommandDown = nil
         }
@@ -100,7 +124,18 @@ final class HotkeyMonitor {
 @MainActor
 final class HumanOverrideMonitor {
     var onOverride: (() -> Void)?
-    var armed = false
+    var armed = false {
+        didSet {
+            if !armed || !oldValue {
+                accumulated = 0
+                if armed { lastTrigger = nil }
+            }
+        }
+    }
+    private(set) var lastTrigger: String?
+    /// A test confined to an app-owned view never moves the system pointer. Passive hover
+    /// elsewhere is unrelated; clicks, drags, scrolling, keys and the emergency stop stay global.
+    weak var hoverWindow: NSWindow?
 
     private var monitors: [Any] = []
     private var lastAgentMove = Date.distantPast
@@ -120,6 +155,12 @@ final class HumanOverrideMonitor {
         if let m = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] e in
             MainActor.assumeIsolated { self?.handle(e) }
         }) { monitors.append(m) }
+        if let m = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] e in
+            MainActor.assumeIsolated {
+                if let window = self?.hoverWindow, e.window === window { self?.handle(e) }
+            }
+            return e
+        }) { monitors.append(m) }
     }
 
     private func handle(_ e: NSEvent) {
@@ -127,15 +168,22 @@ final class HumanOverrideMonitor {
         if let cg = e.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == Executor.marker { return }
         switch e.type {
         case .mouseMoved, .leftMouseDragged:
+            if e.type == .mouseMoved, let window = hoverWindow, !window.frame.contains(NSEvent.mouseLocation) { return }
             // Ignore tiny jitter and the echo of our own warps.
             if Date.now.timeIntervalSince(lastAgentMove) < 0.05 { return }
             accumulated += abs(e.deltaX) + abs(e.deltaY)
-            if accumulated > 12 { accumulated = 0; onOverride?() }
+            if accumulated > 12 {
+                accumulated = 0
+                lastTrigger = e.type == .mouseMoved ? "motion" : "drag"
+                onOverride?()
+            }
         case .keyDown:
             // Esc is handled by the hotkey monitor.
             if e.keyCode == UInt16(kVK_Escape) { return }
+            lastTrigger = "key"
             onOverride?()
         default:
+            lastTrigger = e.type == .scrollWheel ? "scroll" : "click"
             onOverride?()
         }
     }

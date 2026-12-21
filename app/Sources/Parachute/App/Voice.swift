@@ -7,7 +7,12 @@ import ParachuteVoice
 final class Voice {
     private let engine: VoiceEngine
     var onPartial: ((String) -> Void)? { didSet { engine.onPartial = { [weak self] t in self?.pauseToken += 1; self?.onPartial?(t) } } }
-    var onFinal: ((String) -> Void)? { didSet { engine.onFinal = onFinal } }
+    var onFinal: ((VoiceEngine.Utterance, UInt64?) -> Void)?
+    var onStart: (() -> Void)?
+    var onTooLong: (() -> Void)?
+    private var manual = false
+    private var released: UInt64?
+    private var started: UInt64?
     var onLevel: ((Float) -> Void)? { didSet { engine.onLevel = onLevel } }
     var isRunning: Bool { engine.isRunning }
     /// Is this already a complete command? (The on-device checks model answers in about 0.1 s.)
@@ -23,16 +28,28 @@ final class Voice {
         let lang = Locale.current.language.languageCode?.identifier ?? "en"
         config.language = Self.supported.contains(lang) ? lang : "en"
         engine = try VoiceEngine(config: config)
-        // Fast endpointing: at the first short pause the engine already has the final text ready.
-        // The transcriber punctuates, so a sentence that ends in . ? ! is very likely a complete
-        // command: commit at once (about 0.3 s) instead of waiting for the full silence timeout
-        // (about 0.67 s). Otherwise the checks model decides.
-        engine.onSpeechStart = { [weak self] in self?.pauseToken += 1 }
+        // A hold always waits for key-up, regardless of punctuation or pauses.
+        engine.onSpeechStart = { [weak self] in self?.pauseToken += 1; self?.onStart?() }
+        engine.onResume = engine.onSpeechStart
+        engine.onHoldLimit = { [weak self] in
+            guard let self, self.manual else { return }
+            self.stop()
+            self.onTooLong?()
+        }
+        engine.onUtterance = { [weak self] u in
+            guard let self, let started = self.started, u.endpointUptime >= started else { return }
+            self.pauseToken += 1
+            if self.manual {
+                guard self.released != nil, u.reason == .commit else { return }
+                self.started = nil
+            }
+            self.onFinal?(u, self.released)
+        }
         engine.onPause = { [weak self] text in
-            guard let self else { return }
+            guard let self, !self.manual, self.engine.isRunning else { return }
             let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let last = t.last, ".?!。？！".contains(last), t.split(separator: " ").count >= 2 {
-                self.engine.commit()
+            if t.last.map({ ".?!。？！".contains($0) }) == true && t.split(separator: " ").count >= 2 {
+                self.engine.commit(ifPausedOn: text)
                 return
             }
             // Commit only if the user is still quiet when the answer comes back.
@@ -40,17 +57,32 @@ final class Voice {
             let token = self.pauseToken
             Task { @MainActor [weak self] in
                 guard let self, let check = self.isComplete, await check(t), token == self.pauseToken else { return }
-                self.engine.commit()
+                self.engine.commit(ifPausedOn: text)
             }
         }
     }
 
-    func start() throws {
+    func start(held: Bool = false) throws {
         guard !engine.isRunning else { return }
-        try engine.start()
+        pauseToken += 1; manual = held; released = nil
+        started = DispatchTime.now().uptimeNanoseconds
+        try engine.start(manualEndpoint: held)
     }
 
-    func stop() { engine.stop(discardingUtterance: true) }
+    func finishHold() {
+        guard manual, engine.isRunning else { return }
+        released = DispatchTime.now().uptimeNanoseconds
+        engine.stop(discardingUtterance: false)
+    }
+
+    func discardReleasedCommand() {
+        if manual && released != nil { stop() }
+    }
+
+    func stop() {
+        pauseToken += 1; started = nil; released = nil
+        engine.stop(discardingUtterance: true)
+    }
 }
 
 enum VoiceFactory {

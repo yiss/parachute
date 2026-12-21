@@ -1,6 +1,7 @@
 import Foundation
 
 private struct Chunk: Decodable {
+    var model: String?
     var choices: [Choice]?
     var usage: Usage?
     var error: JSONValue?
@@ -50,6 +51,7 @@ struct StreamAssembler {
     private var calls: [Int: PartialCall] = [:]
     private var finishReason: String?
     private var usage: Usage?
+    private var model: String?
     private var timings = Timings()
     private(set) var isDone = false
     private let decoder = JSONDecoder()
@@ -83,6 +85,7 @@ struct StreamAssembler {
         } catch {
             throw LLMError.stream("bad chunk: \(data.prefix(200))")
         }
+        if model == nil { model = chunk.model }
         if let err = chunk.error {
             throw LLMError.api(status: 200, body: "\(err)")
         }
@@ -161,6 +164,7 @@ struct StreamAssembler {
         mark(.done)
         var turn = AssistantTurn(content: content, reasoningContent: sawReasoning ? reasoning : nil,
                                  toolCalls: toolCalls, finishReason: finishReason, usage: usage)
+        turn.reportedModel = model
         turn.timings = timings
         return turn
     }

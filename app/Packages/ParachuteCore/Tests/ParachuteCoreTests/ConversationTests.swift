@@ -336,6 +336,58 @@ private func turn(_ ids: [String]) -> AssistantTurn {
         #expect(throws: StepError.unknownTool("applescript")) { try Step(call("applescript", #"{"script": "beep"}"#)) }
     }
 
+    @Test func centeredDragConvertsExactlyOnceAndRejectsAmbiguity() throws {
+        guard case let .act(_, plan) = try Step(call("drag", #"{"box":[100,90,40,60]}"#)) else {
+            Issue.record("missing gesture"); return
+        }
+        #expect(plan.action == .drag(fromX: 80, fromY: 60, toX: 120, toY: 120))
+        let request = plan.request(id: 1) { _, _, p in CGPoint(x: p.x*2-360, y: p.y/2) }
+        #expect(request.action == .drag(fromX: -200, fromY: 30, toX: -120, toY: 60))
+        for invalid in [#"{"box":[1,2,3]}"#, #"{"box":[8,8,0,8]}"#, #"{"box":[1,2,6,4]}"#,
+                        #"{"box":[5,6,2,2],"from":"a1","to":"a2"}"#, #"{"box":[5,6,2,2],"to_x":10}"#] {
+            #expect(throws: StepError.field(tool: "drag", field: "box")) { try Step(call("drag", invalid)) }
+        }
+    }
+
+    @Test func invalidBatchRecoveryNeverDropsValidCalls() {
+        let broken = ToolCall(index: 0, callID: "bad", name: "steps", args: .null, rawArgs: "{")
+        let empty = call("steps", #"{"steps":[]}"#)
+        #expect(AssistantTurn(toolCalls: [broken, empty]).onlyInvalidBatches)
+        #expect(!AssistantTurn().onlyInvalidBatches)
+        #expect(!AssistantTurn(toolCalls: [call("key", #"{"combo":"up"}"#), broken]).onlyInvalidBatches)
+        #expect(!AssistantTurn(toolCalls: [call("steps", #"{"steps":[{"tool":"done"}]}"#)]).onlyInvalidBatches)
+    }
+
+    @Test func relativeOffsetsRemainSingleModelSelectedDrags() throws {
+        let c = call("drag", #"{"box":[100,100,30,10],"polar":[60,90]}"#)
+        #expect(Tools.expandSteps(c) == nil)
+        guard case let .act(_, plan) = try Step(c) else { Issue.record("expected drag"); return }
+        #expect(plan.action == .drag(fromX: 85, fromY: 155, toX: 115, toY: 165))
+        for json in [#"{"box":[50,20,40,20],"polar":[60,270]}"#, #"{"polar":[10,0]}"#,
+                     #"{"box":[20,20,10,10],"polar":[1,2,3]}"#, #"{"box":[1,2,1,1],"polar":[-1,0]}"#] {
+            #expect(throws: StepError.self) { try Step(call("drag", json)) }
+        }
+    }
+
+    @Test func mapsKeySequences() throws {
+        #expect(throws: StepError.self) { try Step(call("click", #"{"display":-1,"x":5,"y":5}"#)) }
+        #expect(throws: StepError.self) { try Step(call("drag", #"{"display":1e35,"box":[20,30,5,5]}"#)) }
+        #expect(Step.keySequence("left", repeat: 1e200, max: 3) == "left left left")
+        func keys(_ json: String) throws -> String? {
+            guard case .act(_, let planned) = try Step(call("key", json)), case .key(let combo) = planned.action else { return nil }
+            return combo
+        }
+        #expect(try keys(#"{"combo": "cmd + t"}"#) == "cmd+t")
+        #expect(try keys(#"{"combo": "down left", "repeat": 3}"#) == "down left down left down left")
+        #expect(try keys(#"{"combo": "down, left x2"}"#) == "down left down left")
+        #expect(try keys(#"{"combo": "x"}"#) == "x")
+        #expect(try keys(#"{"combo": "up", "repeat": 1000}"#)?.split(separator: " ").count == Step.maxKeys)
+        let run = try Step(call("key", #"{"combo": "down left", "repeat": 5000, "until": "256"}"#))
+        guard case .act(_, let planned) = run, case .key(let combo) = planned.action else { Issue.record("not a key step"); return }
+        #expect(planned.until == "256")
+        #expect(combo.split(separator: " ").count == Step.maxKeysUntil)
+    }
+
     @Test func mapsSay() throws {
         let step = try Step(call("say", #"{"text": "Click here", "at": {"x": 10, "y": 20}, "arrow_to": "a7"}"#))
         #expect(step == .overlay(callID: "c1", .say(text: "Click here", at: .point(CGPoint(x: 10, y: 20), display: nil), arrowTo: .element("a7"))))

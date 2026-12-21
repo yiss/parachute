@@ -16,12 +16,20 @@ final class UIWatcher {
     var onChange: (() -> Void)?
     /// The latest new window or sheet (a dialog, an alert, a save panel): host time and kind.
     private(set) var lastStructural: (time: Double, kind: String)?
+    private(set) var lastLocalEdit = 0.0
+    private(set) var menuOpen = false
+    private var recent: [(Double, String)] = []
+
+    func events(since time: Double) -> [String] {
+        let start = max(time, HostClock.now() - 5)
+        return recent.filter { $0.0 > start }.map(\.1)
+    }
 
     private var observer: AXObserver?
     private var pid: pid_t = 0
     private var activation: NSObjectProtocol?
 
-    private static let notifications: [String] = [
+    nonisolated private static let notifications: [String] = [
         kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXWindowCreatedNotification,
         kAXSheetCreatedNotification, kAXFocusedUIElementChangedNotification, kAXValueChangedNotification,
         kAXTitleChangedNotification, kAXLayoutChangedNotification, kAXUIElementDestroyedNotification,
@@ -44,6 +52,7 @@ final class UIWatcher {
     }
 
     func stop() {
+        recent = []; lastStructural = nil; lastLocalEdit = 0; menuOpen = false
         if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
         activation = nil
         detach()
@@ -64,8 +73,22 @@ final class UIWatcher {
             let watcher = Unmanaged<UIWatcher>.fromOpaque(refcon).takeUnretainedValue()
             let name = notification as String
             MainActor.assumeIsolated {
-                if name == kAXSheetCreatedNotification { watcher.lastStructural = (HostClock.now(), "sheet") }
-                if name == kAXWindowCreatedNotification { watcher.lastStructural = (HostClock.now(), "window") }
+                let now = HostClock.now()
+                let event: String?
+                switch name {
+                case kAXSheetCreatedNotification: watcher.lastStructural = (now, "sheet"); event = "sheet opened"
+                case kAXWindowCreatedNotification: watcher.lastStructural = (now, "window"); event = "window opened"
+                case kAXMenuOpenedNotification: watcher.menuOpen = true; event = "menu opened"
+                case kAXMenuClosedNotification: watcher.menuOpen = false; event = "menu closed"
+                case "AXLoadComplete": event = "page loaded"
+                case kAXValueChangedNotification, kAXFocusedUIElementChangedNotification:
+                    watcher.lastLocalEdit = now; event = nil
+                default: event = nil
+                }
+                if let event {
+                    watcher.recent.append((now, event))
+                    if watcher.recent.count > 8 { watcher.recent.removeFirst() }
+                }
                 watcher.bump()
             }
         }
@@ -91,6 +114,7 @@ final class UIWatcher {
     }
 
     private func detach() {
+        menuOpen = false
         if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
         observer = nil
         pid = 0

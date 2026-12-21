@@ -283,8 +283,7 @@ public struct Conversation: Sendable {
     /// model's actions and their results kept), followed by `note` and the current full keyframe.
     /// If that is still over `maxTokens`, the oldest exchanges go first (never splitting an
     /// assistant turn from its tool results).
-    public mutating func compactEpoch(note: String, keyframeHeader: String, keyframe: ScreenImage, maxTokens: Int = 30_000) {
-        let kept = queued
+    public mutating func compactEpoch(note: String, keyframeHeader: String = "", keyframe: ScreenImage? = nil, maxTokens: Int = 30_000) {
         resolvePending(Self.interruptedResult)
         var body: [Message] = messages.dropFirst().map { m in
             guard let c = m.compact else { return m }
@@ -302,8 +301,7 @@ public struct Conversation: Sendable {
         epoch += 1
         calibration = nil
         appendNote(note)
-        appendScreen(header: keyframeHeader, image: keyframe)
-        messages += kept
+        if let keyframe { appendScreen(header: keyframeHeader, image: keyframe) }
     }
 
     /// Starts a new epoch: drops the history and restarts from the system prompt, a text summary

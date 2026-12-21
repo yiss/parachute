@@ -14,26 +14,28 @@ enum ProtectedUI {
         return bundleIDs.contains(id)
     }
 
+    @MainActor static var desktopAvailable: Bool {
+        guard !ScreenLock.isLocked, let front = NSWorkspace.shared.frontmostApplication else { return false }
+        return !isProtected(pid: front.processIdentifier)
+    }
+
     /// Whether `action` would land on protected UI: the frontmost app for keyboard input and
     /// presses, the app under the point for pointer actions.
     @MainActor static func blocks(_ action: Action) -> Bool {
-        if let front = NSWorkspace.shared.frontmostApplication, isProtected(pid: front.processIdentifier) {
-            switch action {
-            case .press, .setValue, .click, .clickElement, .select, .type, .key, .drag, .dragElements: return true
-            default: break
-            }
+        guard desktopAvailable else { return true }
+        switch action {
+        case let .click(x, y, _, _), let .scroll(x, y, _, _), let .moveTo(x, y): return blocks(point: CGPoint(x: x, y: y))
+        case let .drag(fx, fy, tx, ty): return blocks(point: CGPoint(x: fx, y: fy)) || blocks(point: CGPoint(x: tx, y: ty))
+        default: return false
         }
-        let point: CGPoint? = switch action {
-        case let .click(x, y, _, _): CGPoint(x: x, y: y)
-        case let .drag(fx, fy, _, _): CGPoint(x: fx, y: fy)
-        default: nil
-        }
-        guard let point else { return false }
+    }
+
+    static func blocks(point: CGPoint) -> Bool {
         var el: AXUIElement?
         guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &el) == .success,
-              let el else { return false }
+              let el else { return true }
         var pid: pid_t = 0
-        AXUIElementGetPid(el, &pid)
+        guard AXUIElementGetPid(el, &pid) == .success else { return true }
         return isProtected(pid: pid)
     }
 }

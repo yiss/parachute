@@ -7,7 +7,7 @@ extension AppModel {
         phase = p
         let working = p == .thinking || p == .acting
         if let perceiver { Task { await perceiver.setWorking(working) } }
-        override.armed = p == .acting
+        override.armed = p == .acting || p == .thinking
         switch p {
         case .idle, .listening:
             overlay.stepLabel = ""

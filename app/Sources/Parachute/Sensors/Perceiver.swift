@@ -39,9 +39,21 @@ actor Perceiver {
     private var available = false
     private var reads: [UInt64: ScreenRead] = [:]
     private var queued: [UInt64] = []
-    private var frames: [UInt64: Keyframe] = [:]
+    private struct Job {
+        let frame: Keyframe
+        let expectation: String?
+        let submitted: Double
+    }
+    private var frames: [UInt64: Job] = [:]
     private var worker: Task<Void, Never>?
     private var expectation: (text: String, since: Double)?
+    private var recent: [(time: Double, frame: UInt64, display: DisplayID, summary: String)] = []
+
+    func events(display: DisplayID, since: Double, excluding: Set<UInt64>) -> [String] {
+        let start = max(since, HostClock.now() - 5)
+        return recent.filter { $0.display == display && $0.time > start && !excluding.contains($0.frame) }
+            .suffix(3).map { "earlier f\($0.frame): \($0.summary)" }
+    }
 
     static let maxSide = 768
 
@@ -55,6 +67,15 @@ actor Perceiver {
 
     /// d1 only reads while the agent works; just talking or browsing costs no GPU.
     private var working = false
+    private var speechActive = false
+    func setSpeechActive(_ active: Bool) {
+        speechActive = active
+        if active {
+            let drop = queued.filter { frames[$0]?.expectation == nil }
+            queued.removeAll { drop.contains($0) }
+            for id in drop { frames[id] = nil }
+        }
+    }
     func setWorking(_ on: Bool) { working = on }
 
     /// The postcondition of the step being executed; checked on keyframes taken from `since` on.
@@ -63,17 +84,24 @@ actor Perceiver {
     }
 
     func reset() {
-        reads = [:]; queued = []; frames = [:]; expectation = nil
+        reads = [:]; queued = []; frames = [:]; expectation = nil; recent = []; speechActive = false
     }
 
     /// A keyframe was encoded. Heartbeats (taken while idle) are skipped.
     func submit(_ kf: Keyframe) {
         guard available, working, kf.reason != .heartbeat else { return }
-        frames[kf.id] = kf
+        let exp = expectation.flatMap { kf.time >= $0.since ? $0.text : nil }
+        guard !speechActive || exp != nil else { return }
+        // Preserve pending postconditions. Older advisory work for this display is obsolete.
+        let obsolete = queued.filter { frames[$0]?.frame.display == kf.display && frames[$0]?.expectation == nil }
+        for id in obsolete { frames[id] = nil }
+        queued.removeAll { obsolete.contains($0) }
+        frames[kf.id] = Job(frame: kf, expectation: exp, submitted: HostClock.now())
         queued.append(kf.id)
         // Keep the backlog short: the newest changes matter most.
-        while queued.count > 3, let drop = queued.first {
-            queued.removeFirst()
+        while queued.count > 3 {
+            let index = queued.firstIndex { frames[$0]?.expectation == nil } ?? 0
+            let drop = queued.remove(at: index)
             frames[drop] = nil
         }
         if worker == nil { worker = Task { await self.drain() } }
@@ -84,19 +112,25 @@ actor Perceiver {
         let deadline = HostClock.now() + timeout
         while true {
             if let r = reads[id] { return r }
-            guard frames[id] != nil, HostClock.now() < deadline else { return nil }
+            guard !Task.isCancelled, frames[id] != nil, HostClock.now() < deadline else { return nil }
             try? await Task.sleep(for: .milliseconds(15))
         }
     }
 
     private func drain() async {
         // Newest first: the latest change is what decisions need.
-        while let id = queued.last {
-            queued.removeLast()
-            guard let kf = frames[id] else { continue }
-            let exp = expectation.flatMap { kf.time >= $0.since ? $0.text : nil }
-            if let r = await readFrame(kf, expectation: exp) {
+        while !queued.isEmpty {
+            let index = queued.lastIndex { frames[$0]?.expectation != nil } ?? queued.count - 1
+            let id = queued.remove(at: index)
+            guard let job = frames[id] else { continue }
+            let queueMs = Int((HostClock.now() - job.submitted) * 1000)
+            if let r = await readFrame(job.frame, expectation: job.expectation), frames[id] != nil {
+                AppLog.write("screen check: f\(id) queued \(queueMs) ms, infer \(Int(r.ms)) ms, required=\(job.expectation != nil)")
                 reads[id] = r
+                if r.modal >= 0.6 || r.error >= 0.6 {
+                    recent.append((HostClock.now(), id, job.frame.display, r.summary))
+                    if recent.count > 8 { recent.removeFirst() }
+                }
                 if reads.count > 128, let oldest = reads.keys.min() { reads[oldest] = nil }
             }
             frames[id] = nil

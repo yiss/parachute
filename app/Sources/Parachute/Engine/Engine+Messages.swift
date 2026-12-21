@@ -9,9 +9,11 @@ extension Engine {
     /// points at, if anything.
     /// Doesn't block the loop: messages are queued and stream in order.
     func say(_ text: String, at: Anchor? = nil, arrowTo: Anchor? = nil) async {
-        let prev = sayChain
+        guard !Task.isCancelled else { return }
+        let prev = sayChain, revision = sessionRevision
         sayChain = Task { [weak self] in
             await prev?.value
+            guard !Task.isCancelled, self?.sessionRevision == revision else { return }
             await self?.showSay(text, at: at, arrowTo: arrowTo)
         }
     }
@@ -27,19 +29,20 @@ extension Engine {
                 return lastAX?.elements.first(where: { $0.id == id })?.frame
             }
         }
-        host.log("said: " + String(text.prefix(240)).replacingOccurrences(of: "\n", with: " "))
+        host.log("said: \(text.count) characters")
         nextBubble += 1
         let id = nextBubble
         await host.overlay(.bubbleBegin(id: id))
         if let target { await host.overlay(.highlight(target)) }
         var i = text.startIndex
         while i < text.endIndex {
+            guard !Task.isCancelled else { return }
             let j = text.index(i, offsetBy: 4, limitedBy: text.endIndex) ?? text.endIndex
             await host.overlay(.bubbleDelta(id: id, text: String(text[i..<j])))
             i = j
             try? await Task.sleep(for: .milliseconds(12))
         }
-        await host.overlay(.bubbleEnd(id: id))
+        if !Task.isCancelled { await host.overlay(.bubbleEnd(id: id)) }
     }
 
     /// A short, human explanation of a model/network failure.

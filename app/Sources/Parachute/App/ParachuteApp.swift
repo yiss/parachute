@@ -75,6 +75,7 @@ struct SettingsView: View {
 
 private struct GeneralSettings: View {
     let model: AppModel
+    @AppStorage(Defaults.Key.holdToCommand.rawValue) private var holdToCommand = false
     @AppStorage(Defaults.Key.hudGlowEnabled.rawValue) private var glowEnabled = true
     @AppStorage(Defaults.Key.hudGlowPalette.rawValue) private var palette = "original"
     @AppStorage(Defaults.Key.cursorSpeed.rawValue) private var cursorSpeed = 2600.0
@@ -121,6 +122,11 @@ private struct GeneralSettings: View {
             }
             Section("Shortcuts") {
                 LabeledContent("Start or stop", value: "Tap the right ⌘ key")
+                Toggle("Hold right Option to speak", isOn: $holdToCommand)
+                if holdToCommand {
+                    Text("During a session, hold the right ⌥ key while speaking. Release it to run the command. Pressing another key cancels the recording.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 LabeledContent("Stop the agent", value: "Esc Esc, or say “stop”")
                 LabeledContent("Move the HUD", value: "Drag the pill")
             }
@@ -129,6 +135,7 @@ private struct GeneralSettings: View {
             }
         }
         .formStyle(.grouped)
+        .onChange(of: holdToCommand) { model.applyHoldMode() }
         .onChange(of: glowEnabled) { model.applyGlow(enabled: glowEnabled, palette: palette) }
         .onChange(of: palette) { model.applyGlow(enabled: glowEnabled, palette: palette) }
         .onChange(of: visibleInRecordings) { model.applySharing() }

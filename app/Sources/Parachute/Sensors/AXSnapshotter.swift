@@ -1,6 +1,9 @@
 import AppKit
 import ApplicationServices
 import ParachuteKit
+#if PARACHUTE_LOCAL_EVAL
+import CoreTestKit
+#endif
 
 /// Builds the UI graph of the focused window from its accessibility tree: the controls, nested in
 /// the containers that give them meaning (toolbar, web page, dialog, list, landmarks, named groups
@@ -14,6 +17,11 @@ final class AXSnapshotter: @unchecked Sendable {
     static let maxDepth = 28
 
     private let queue = DispatchQueue(label: "app.parachute.ax", qos: .userInitiated)
+    private let focusedApp: @Sendable () -> NSRunningApplication?
+
+    init(focusedApp: @escaping @Sendable () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication }) {
+        self.focusedApp = focusedApp
+    }
     private let lock = NSLock()
     private var refs: [String: AXUIElement] = [:]
     private var ids: [AXUIElement: String] = [:]
@@ -22,6 +30,8 @@ final class AXSnapshotter: @unchecked Sendable {
     /// Bundle id of the app the current element ids (`press`) belong to.
     var lastBundleID: String? { lock.lock(); defer { lock.unlock() }; return refsBundleID }
     private var enhancedPIDs: Set<pid_t> = []
+    /// Accessed only on `queue`. A new window or detached web area forces discovery again.
+    private var cachedWebArea: (window: AXUIElement, web: AXUIElement, generation: UInt64, time: Double)?
 
     private static let interactiveRoles: Set<String> = [
         "AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
@@ -71,15 +81,76 @@ final class AXSnapshotter: @unchecked Sendable {
         return refs[id]
     }
 
+    func isFocusedWindow(_ snapshot: AXSnapshot) -> Bool {
+        guard let id = snapshot.windowID else { return true } // Finder desktop
+        guard let expected = element(for: id) else { return false }
+        let app = AXUIElementCreateApplication(snapshot.pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        guard let current = app.attribute(kAXFocusedWindowAttribute) else { return false }
+        return CFEqual(expected, current)
+    }
+
+    #if PARACHUTE_LOCAL_EVAL
+    /// Probe fixture controls directly, without scheduling another breadth-first walk.
+    /// nil means the observation is unavailable, including changed identity or a stale window.
+    func evidence(_ binding: LocalBinding, in snapshot: AXSnapshot, before: Bool) async -> Bool? {
+        await Task.detached(priority: .userInitiated) { [self] () -> Bool? in
+            guard isFocusedWindow(snapshot), let first = binding.targets.first else { return nil }
+            var refs: [AXUIElement] = []
+            for target in binding.targets {
+                guard let element = element(for: target.id) else { return nil }
+                let attrs = Self.attributes(element)
+                let isFile = target.role == "File" || target.role == "Folder"
+                guard attrs.enabled, let frame = attrs.frame, !frame.isEmpty,
+                      isFile ? ["AXRow", "AXOutlineRow", "AXImage"].contains(attrs.role) : attrs.role == "AX" + target.role else { return nil }
+                let label = isFile && attrs.label.isEmpty ? Self.rowText(element).0 : attrs.label
+                if before {
+                    guard label == target.label, frame == target.frame else { return nil }
+                } else if case .label = binding.evidence {
+                    guard frame.intersects(target.frame) else { return nil }
+                } else if label != target.label { return nil }
+                refs.append(element)
+                switch binding.evidence {
+                case .selection: continue
+                case .highlight: return true
+                case .number:
+                    guard let range = Self.range(element), let expected = first.range,
+                          range.min == expected.min, range.max == expected.max, let value = attrs.value, Double(value) != nil else { return nil }
+                case .checked: guard UIElementInfo.checkedState(attrs.value) != nil else { return nil }
+                case .selected:
+                    let selected = (element.attribute(kAXSelectedAttribute) as? Bool) ?? UIElementInfo.checkedState(attrs.value)
+                    guard let selected else { return nil }
+                    return selected
+                case .label: break
+                }
+                return binding.matches(label: label, value: attrs.value, selected: nil)
+            }
+            guard let parent = Self.commonParent(refs), let selected = parent.attribute(kAXSelectedChildrenAttribute) as? [AXUIElement] else { return nil }
+            return selected.count == refs.count && refs.allSatisfy { expected in selected.contains { CFEqual($0, expected) } }
+        }.value
+    }
+
+    static func commonParent(_ elements: [AXUIElement]) -> AXUIElement? {
+        guard let ref = elements.first?.attribute(kAXParentAttribute), CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        let parent = ref as! AXUIElement
+        for element in elements.dropFirst() {
+            guard let p = element.attribute(kAXParentAttribute), CFEqual(parent, p) else { return nil }
+        }
+        return parent
+    }
+    #endif
+
     /// Why element `id` can't be acted on right now (gone, disabled, off screen), or nil if it can.
-    func problem(with id: String) -> String? {
-        guard let el = element(for: id) else { return id.hasPrefix("a") ? "unknown element \(id)" : nil }
-        var ref: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &ref)
-        if err == .invalidUIElement { return "\(id) is gone: the screen changed; act on the current graph" }
-        var enabled: CFTypeRef?
-        if AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &enabled) == .success, (enabled as? Bool) == false {
-            return "\(id) is disabled right now"
+    func problem(with id: String, expected: UIElementInfo? = nil) -> String? {
+        guard let el = element(for: id) else { return "unknown element \(id)" }
+        let attrs = Self.attributes(el)
+        guard !attrs.role.isEmpty, let frame = attrs.frame, !frame.isEmpty else { return "\(id) is unavailable. Check the current graph." }
+        guard attrs.enabled else { return "\(id) is disabled right now" }
+        if let expected {
+            guard expected.frame.intersects(frame) else { return "\(id) moved. Check the updated graph." }
+            if !expected.label.isEmpty, !attrs.label.isEmpty, expected.label != attrs.label {
+                return "\(id) changed labels. Check the updated graph."
+            }
         }
         return nil
     }
@@ -114,7 +185,7 @@ final class AXSnapshotter: @unchecked Sendable {
     }
 
     private func takeSnapshot() -> AXSnapshot? {
-        guard AXIsProcessTrusted(), let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        guard AXIsProcessTrusted(), let app = focusedApp() else { return nil }
         let pid = app.processIdentifier
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.25)
@@ -182,6 +253,8 @@ final class AXSnapshotter: @unchecked Sendable {
                     if isFinder, let url = isRow ? rowFile : role == "AXImage" ? Self.fileURL(el) : nil {
                         shownRole = Self.isFolder(url) ? "Folder" : "File"
                         value = Self.isSelected(el) ? "selected" : nil
+                    } else if role == "AXTab" || role == "AXRadioButton" {
+                        if Self.isSelected(el) { value = "selected" }
                     } else if isRow, Self.isSelected(el) {
                         value = "selected"
                     }
@@ -223,30 +296,43 @@ final class AXSnapshotter: @unchecked Sendable {
         if let window { AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) }
         lock.lock()
         for i in out.indices { out[i].id = idLocked(found[i]) }
+        let windowID = window.map { idLocked($0) }
         refsBundleID = app.bundleIdentifier
         lock.unlock()
-        return AXSnapshot(
+        var snapshot = AXSnapshot(
             timestamp: Date(), app: app.localizedName ?? "",
             bundleID: app.bundleIdentifier ?? "", pid: pid, windowTitle: (title as? String) ?? "",
             windowFrame: windowFrame,
             elements: out, truncated: truncated, url: pageURL)
+        snapshot.windowID = windowID
+        return snapshot
     }
 
     // MARK: - Page content
 
     /// The focused window of the frontmost app and its web area (browsers, web views), if any.
-    private func focusedWindowAndWebArea() -> (AXUIElement, AXUIElement?)? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+    private func focusedWindowAndWebArea(generation: UInt64? = nil) -> (AXUIElement, AXUIElement?)? {
+        guard let app = focusedApp() else { return nil }
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, 0.25)
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &ref) == .success, let ref else { return nil }
         let window = ref as! AXUIElement
+        if let cached = cachedWebArea, generation == cached.generation, HostClock.now() - cached.time < 0.5,
+           CFEqual(cached.window, window),
+           Self.string(cached.web, kAXRoleAttribute) == "AXWebArea",
+           let owner = cached.web.attribute(kAXWindowAttribute), CFEqual(owner, window) {
+            return (window, cached.web)
+        }
+        cachedWebArea = nil
         var frontier: [(AXUIElement, Int)] = [(window, 0)]
         var i = 0
         while i < frontier.count, i < 600 {
             let (el, d) = frontier[i]; i += 1
-            if Self.string(el, kAXRoleAttribute) == "AXWebArea" { return (window, el) }
+            if Self.string(el, kAXRoleAttribute) == "AXWebArea" {
+                if let generation { cachedWebArea = (window, el, generation, HostClock.now()) }
+                return (window, el)
+            }
             if d < 14 { for c in Self.allChildren(el) { frontier.append((c, d + 1)) } }
         }
         return (window, nil)
@@ -258,10 +344,10 @@ final class AXSnapshotter: @unchecked Sendable {
     }
 
     /// URL and loading state of the focused window's web page (nil: no web page).
-    func pageState() async -> PageState? {
+    func pageState(generation: UInt64) async -> PageState? {
         await withCheckedContinuation { cont in
             queue.async {
-                guard let (_, web) = self.focusedWindowAndWebArea(), let web else { return cont.resume(returning: nil) }
+                guard let (_, web) = self.focusedWindowAndWebArea(generation: generation), let web else { return cont.resume(returning: nil) }
                 var loaded: CFTypeRef?, progress: CFTypeRef?, busy: CFTypeRef?
                 AXUIElementCopyAttributeValue(web, "AXLoaded" as CFString, &loaded)
                 AXUIElementCopyAttributeValue(web, "AXLoadingProgress" as CFString, &progress)

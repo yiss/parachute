@@ -6,36 +6,62 @@ import ParachuteKit
 /// What the model sees of the screen: keyframes, their headers and uploads, and coordinates.
 extension Engine {
     func newConversation() -> Conversation {
-        config.llm.supportsImages ? Conversation() : Conversation(systemPrompt: Prompt.system + Prompt.textOnlyNote)
+        Conversation(systemPrompt: Prompt.system + Prompt.intentGuidance + (config.llm.supportsImages ? "" : Prompt.textOnlyNote))
     }
 
     var textOnlySuffix: String { config.llm.supportsImages ? "" : " (no image: text-only model)" }
 
     /// Appends recorded screen keyframes (full frames or images of only what changed) with d1's
     /// reading of each, or a note that nothing changed. Returns d1 summaries for the trace.
-    func showScreen(_ frames: [CapturedFrame]) async -> [String] {
+    func showScreen(_ frames: [CapturedFrame], after action: Action? = nil) async -> [String] {
         guard let host else { return [] }
+        let observed = HostClock.now()
+        let events = await host.recentEvents(since: lastObservation, excluding: Set(frames.compactMap(\.keyframeID)))
+        guard !Task.isCancelled else { return [] }
+        lastObservation = observed
+        if !events.isEmpty {
+            conversation.appendNote("[recent UI events, may have ended] " + events.joined(separator: "; "))
+        }
         guard !frames.isEmpty else {
             let since = lastShown.values.max().map { " since f\($0)" } ?? ""
             conversation.appendNote("[screen] unchanged\(since)")
             return []
         }
         var notes: [String] = []
+        var readings: [ScreenRead?] = []
         for f in frames {
             // Never hold a decision for d1: use its reading if it is already there.
             var read: ScreenRead?
             if let id = f.keyframeID { read = await host.screenRead(id, timeout: 0) }
+            readings.append(read)
             notes.append(read.map { "\($0.summary) (\(Int($0.ms)) ms)" } ?? "no d1 reading")
-            if config.llm.supportsImages, explainedByGraph(f, read: read) {
+        }
+        // A sequence of isolated key edits loses the surrounding list/board. Give one coherent
+        // observation instead. Preserve transient evidence and always allow an explicit look.
+        if case .key = action, config.llm.supportsImages, frames.count > 1, events.allSatisfy({ $0.hasPrefix("scroll ") }),
+           frames.allSatisfy({ !$0.full && $0.display == frames[0].display && !$0.regions.contains(where: { $0.note == "appeared" }) }),
+           readings.compactMap({ $0 }).allSatisfy({ $0.modal < 0.6 && $0.error < 0.6 && $0.expectMet == nil }),
+           let full = await host.fullFrame(display: frames[0].display), full.full,
+           full.time >= (frames.last?.time ?? 0), !full.jpeg.isEmpty {
+            guard !Task.isCancelled else { return [] }
+            conversation.appendScreen(header: header(for: full, read: nil), image: image(for: full, fileID: uploadedID(full)))
+            register(full); upload(full)
+            notes[0] += " · replaced \(frames.count) deltas with full \(full.jpeg.count / 1024) KiB"
+            return notes
+        }
+        guard !Task.isCancelled else { return [] }
+        for (i, f) in frames.enumerated() {
+            let read = readings[i]
+            if config.llm.supportsImages, frames.count == 1, events.isEmpty, explainedByGraph(f, read: read) {
                 conversation.appendNote(header(for: f, read: read) + " (no image: these changes are the UI graph changes above)")
-                notes[notes.count - 1] += " · explained by the graph"
+                notes[i] += " · explained by the graph"
             } else if config.llm.supportsImages {
                 conversation.appendScreen(header: header(for: f, read: read), image: image(for: f, fileID: uploadedID(f)))
+                if uploadedID(f) == nil { upload(f) }
             } else {
                 conversation.appendNote(header(for: f, read: read) + textOnlySuffix)
             }
             register(f)
-            if uploadedID(f) == nil { upload(f) }
         }
         return notes
     }
@@ -62,29 +88,19 @@ extension Engine {
     /// Uploads a keyframe once; when done, any inline copy of it in the history is swapped for the
     /// file (same tokens, so the cache holds), so later requests don't re-send its base64.
     func upload(_ frame: CapturedFrame) {
-        guard sessionActive, config.ready, config.llm.supportsFiles, let kid = frame.keyframeID else { return }
+        guard sessionActive, host?.scopedRun == nil, host?.desktopTrial == nil, ProtectedUI.desktopAvailable, config.ready,
+              config.llm.supportsFiles, let kid = frame.keyframeID else { return }
         if let id = uploads[kid] { conversation.bindFile(key: kid, fileID: id); return }
         guard !inFlight.contains(kid) else { return }
         inFlight.insert(kid)
-        let llm = llm
+        let llm = llm, revision = sessionRevision
         Task { [weak self] in
             let id = try? await llm.uploadImage(ScreenImage(jpeg: frame.jpeg))
-            guard let self else { return }
+            guard let self, self.sessionRevision == revision else { return }
             self.inFlight.remove(kid)
             guard let id, self.sessionActive else { return }
             self.uploads[kid] = id
             self.conversation.bindFile(key: kid, fileID: id)
-        }
-    }
-
-    /// The change regions of a frame, in global points.
-    func changeRects(_ f: CapturedFrame) -> [CGRect] {
-        let src = f.srcSize == .zero ? f.imageSize : f.srcSize
-        guard src.width > 0, src.height > 0 else { return [] }
-        let sx = f.displayFrame.width / src.width, sy = f.displayFrame.height / src.height
-        return f.regions.map { r in
-            CGRect(x: f.displayFrame.minX + r.src.minX * sx, y: f.displayFrame.minY + r.src.minY * sy,
-                   width: r.src.width * sx, height: r.src.height * sy)
         }
     }
 
@@ -108,6 +124,9 @@ extension Engine {
             h += " changes since \(prev), image \(Int(f.imageSize.width))x\(Int(f.imageSize.height))px: " + parts.joined(separator: "; ") + "]"
         }
         if let read { h += " d1: " + read.summary }
+        if f.full, config.llm.supportsImages, let lastAX, let info = host?.canvasInsights(in: lastAX, for: f) {
+            h += "\n" + info
+        }
         return h
     }
 
@@ -119,7 +138,7 @@ extension Engine {
             ?? lastFull.values.first(where: \.isMain) ?? lastFull.values.first
         guard let f, f.imageSize.width > 0 else { return p }
         let src: CGPoint
-        if let r = f.regions.first(where: { $0.dst.insetBy(dx: -2, dy: -2).contains(p) }) {
+        if let r = f.regions.first(where: { $0.dst.contains(p) }) {
             src = r.sourcePoint(p)
         } else if !f.full, frame != nil {
             // Outside every crop: treat as latest-full-frame pixels.

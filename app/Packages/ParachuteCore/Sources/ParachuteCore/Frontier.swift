@@ -14,14 +14,43 @@ public struct FocusTargets: Sendable, Equatable {
     }
 }
 
+/// The graph the model can actually address. Folded nodes belong only to the local snapshot.
+public struct GraphView: Sendable {
+    public let snapshot: AXSnapshot
+    public let text: String
+    fileprivate var folded = false
+
+    /// A fresh view conveys changes in hierarchy, reading order and which controls were folded.
+    public func update(from previous: GraphView?) -> String {
+        guard let previous, previous.snapshot.truncated == snapshot.truncated, previous.folded == folded,
+              let diff = Prompt.renderAXDiff(from: previous.snapshot, to: snapshot),
+              diff.count * 10 < text.count * 6 else { return text }
+        if diff == "[ax] unchanged", previous.text != text { return text }
+        let before = previous.snapshot.elements, after = snapshot.elements
+        if !before.elementsEqual(after, by: { $0.id == $1.id && $0.depth == $1.depth }) {
+            // A +/- delta is unambiguous for a flat, complete list. Rebuild when membership
+            // changed because of folding or the diff would lose parent/order information.
+            guard !folded, before.allSatisfy({ $0.depth == 0 }), after.allSatisfy({ $0.depth == 0 }) else { return text }
+            let oldIDs = before.map(\.id), newIDs = after.map(\.id)
+            let shared = Set(oldIDs).intersection(newIDs)
+            guard oldIDs.filter(shared.contains) == newIDs.filter(shared.contains) else { return text }
+        }
+        return diff
+    }
+}
+
 extension Prompt {
     /// Like renderAX, but when the window has more than `budget` elements: the relevant ones in full
     /// (with their ancestors), the rest collapsed per container into one line
     /// `  … 24 more: "Recents", "Desktop", "Documents"…` (indented at the children's depth). Same header.
     /// With `budget` or fewer elements it returns exactly `renderAX(snap)`.
     public static func renderAXFocused(_ snap: AXSnapshot, targets: FocusTargets, budget: Int = 90) -> String {
+        graphView(snap, targets: targets, budget: budget).text
+    }
+
+    public static func graphView(_ snap: AXSnapshot, targets: FocusTargets, budget: Int = 90) -> GraphView {
         let els = snap.elements
-        guard els.count > budget else { return renderAX(snap) }
+        guard els.count > budget else { return GraphView(snapshot: snap, text: renderAX(snap)) }
         let tree = FrontierTree(els)
         let scores = relevance(snap, targets: targets, tree: tree)
         var keep = [Bool](repeating: false, count: els.count)
@@ -40,7 +69,7 @@ extension Prompt {
         for i in els.indices where els[i].focused || tree.inModal[i] { add(i, force: true) }
         let order = els.indices.sorted { scores[$0] != scores[$1] ? scores[$0] > scores[$1] : $0 < $1 }
         for i in order where kept < budget { add(i, force: false) }
-        guard kept < els.count else { return renderAX(snap) }
+        guard kept < els.count else { return GraphView(snapshot: snap, text: renderAX(snap)) }
 
         // Element lines come from renderAX itself, so they match it (and its diffs) byte for byte.
         var empty = snap
@@ -80,7 +109,9 @@ extension Prompt {
         }
         for r in tree.roots where keep[r] { emit(r) }
         collapse(tree.roots)
-        return out
+        var visible = snap
+        visible.elements = els.indices.compactMap { keep[$0] ? els[$0] : nil }
+        return GraphView(snapshot: visible, text: out, folded: true)
     }
 
     /// Relevance of each element (same order as snap.elements), for tests and the engine.
@@ -121,7 +152,7 @@ extension Prompt {
         "Incrementor", "SegmentedControl", "DisclosureTriangle",
     ]
 
-    fileprivate static func bareRole(_ role: String) -> String {
+    static func bareRole(_ role: String) -> String {
         role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
     }
 

@@ -81,12 +81,12 @@ public actor LLM {
 
     /// Streams a decision. `onEvent` receives events as they arrive — tool calls as soon as their
     /// arguments are complete. Cancelling the calling task cancels the HTTP request.
-    public func decide(_ conv: Conversation, options: DecideOptions = DecideOptions(),
+    public func decide(_ conv: Conversation, options: DecideOptions = DecideOptions(), preparedBody: Data? = nil,
                        onEvent: @escaping @Sendable (LLMEvent) -> Void = { _ in }) async throws -> AssistantTurn {
         var r = request(chatURL, method: "POST")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        r.httpBody = requestBody(conv, options: options, stream: true)
+        r.httpBody = preparedBody ?? requestBody(conv, options: options, stream: true)
         let promptMessages = conv.pendingCalls.isEmpty ? conv.count : 0
         let epoch = conv.epoch
 

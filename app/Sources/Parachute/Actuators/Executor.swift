@@ -1,13 +1,19 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import ParachuteCore
 import ParachuteKit
+#if PARACHUTE_LOCAL_EVAL
+import CoreTestKit
+#endif
 
 /// Executes agent actions on the user's Mac.
 @MainActor
 final class Executor {
     /// Tag on every synthetic event so the human-override monitor can ignore our own input.
     static let marker: Int64 = 0x5041_5241_4348 // "PARACH"
+    /// Pause between the keys of a sequence (ms).
+    static let keyGap = 40
 
     /// Pointer speed in points per second when Parachute moves the pointer visibly
     /// (`keepPointer` off); `.infinity` = instant.
@@ -21,6 +27,16 @@ final class Executor {
     private var home: CGPoint?
     /// Frames of elements read from the screen (`v` ids), global points.
     var visualFrame: ((String) -> CGRect?)?
+    /// Revalidate after every suspension in a multi-event gesture. The host supplies a
+    /// focus and lock check; never deliver a trailing click, typed chunk or Return on takeover.
+    var inputAllowed: ((pid_t) -> Bool)?
+    private var recipient: pid_t?
+    private var canSend: Bool {
+        guard !Task.isCancelled else { return false }
+        guard let inputAllowed else { return true }
+        guard let recipient else { return false }
+        return inputAllowed(recipient)
+    }
 
     private let ax: AXSnapshotter
     private let source: CGEventSource?
@@ -31,9 +47,109 @@ final class Executor {
         source?.userData = Self.marker
     }
 
-    func perform(_ action: Action, modifiers: [String] = []) async -> (Bool, String) {
-        defer { returnPointer() }
+    /// A scoped keyboard task has no access to the pointer, shortcuts, text entry or other tools.
+    struct ArrowTarget {
+        var responder: NSView?
+        var limit: Int
+        var active: () -> Bool
+        var sent: (String) -> Void
+        var stop: @MainActor (ArraySlice<String>) async -> Bool
+    }
+
+    func perform(_ action: Action, modifiers: [String] = [], until: String? = nil, arrows: ArrowTarget? = nil) async -> (Bool, String) {
+        recipient = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        defer { returnPointer(); recipient = nil }
+        if let arrows {
+            guard case let .key(combo) = action, modifiers.isEmpty else { return (false, "Only arrow keys are available") }
+            let keys = KeyCombo.sequence(combo)
+            guard !keys.isEmpty, keys.allSatisfy({ ["up", "down", "left", "right"].contains($0) }) else { return (false, "Expected plain arrow keys") }
+            var sent = 0
+            let batch = keys.prefix(arrows.limit)
+            for name in batch {
+                guard !Task.isCancelled, arrows.active() else { return (false, "input interrupted after \(sent) keys") }
+                if await arrows.stop(batch.dropFirst(sent)) { break }
+                guard !Task.isCancelled, arrows.active() else { return (false, "input interrupted after \(sent) keys") }
+                CommandTiming.current?.markDispatch()
+                guard key(name, in: arrows.responder) else { return (false, "could not deliver arrow") }
+                arrows.sent(name)
+                sent += 1
+                try? await Task.sleep(for: .milliseconds(14))
+            }
+            return (true, "pressed \(sent) of \(keys.count) requested keys; current grid follows")
+        }
+        guard canSend else { return (false, "Input target unavailable") }
+        CommandTiming.current?.markDispatch()
+        if case let .key(combo) = action, let until, KeyCombo.sequence(combo).count > 1 {
+            return await pressRun(KeyCombo.sequence(combo), until: until)
+        }
         return await performAction(action, modifiers: modifiers)
+    }
+
+    #if PARACHUTE_LOCAL_EVAL
+    /// A fixture binding permits exactly one native operation. Never try a coordinate click after
+    /// an ambiguous native response. Only a subsequent live read can confirm success.
+    func dispatchLocal(_ binding: LocalBinding) -> AXError {
+        let refs = binding.targets.compactMap { ax.element(for: $0.id) }
+        guard let element = refs.first, refs.count == binding.targets.count, !Task.isCancelled else { return .invalidUIElement }
+        switch binding.evidence {
+        case .number(let target, _):
+            guard Self.isSettable(element, kAXValueAttribute) else { return .attributeUnsupported }
+            CommandTiming.current?.markDispatch()
+            return AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, NSNumber(value: target))
+        case .selection:
+            guard let parent = AXSnapshotter.commonParent(refs), Self.isSettable(parent, kAXSelectedChildrenAttribute) else { return .attributeUnsupported }
+            CommandTiming.current?.markDispatch()
+            return AXUIElementSetAttributeValue(parent, kAXSelectedChildrenAttribute as CFString, refs as CFArray)
+        case .label, .selected, .checked:
+            CommandTiming.current?.markDispatch()
+            return AXUIElementPerformAction(element, kAXPressAction as CFString)
+        case .highlight: return .actionUnsupported
+        }
+    }
+    #endif
+
+    /// Whether `text` shows on screen now (the focused window's graph or its recognised text).
+    var textVisible: ((String) async -> Bool)?
+    /// Whether the focused display changed since a host time.
+    var screenChanged: ((Double) -> Bool)?
+
+    /// A repeated key sequence that runs until `until` shows on screen: checked in the background
+    /// after each cycle while the keys go on, so the run never waits for a check. Also stops when a
+    /// whole cycle twice leaves the screen as it was (no move left), or when the run is cancelled.
+    private func pressRun(_ keys: [String], until: String) async -> (Bool, String) {
+        if let bad = keys.first(where: { KeyCombo($0).flatMap { KeyCodes.code(for: $0.key) } == nil }) {
+            return (false, "unknown key combo \(bad)")
+        }
+        let cycle = KeyCombo.cycleLength(keys)
+        final class Probe { var running = false; var found = false }
+        let probe = Probe()
+        var cycleStart = HostClock.now()
+        var still = 0
+        for (i, k) in keys.enumerated() {
+            guard canSend else { return (false, "stopped after \(i) of \(keys.count) keys") }
+            if probe.found { return (true, "pressed \(i) keys; “\(until)” is on screen") }
+            guard key(k) else { return (false, "key interrupted") }
+            try? await Task.sleep(for: .milliseconds(Self.keyGap))
+            guard (i + 1) % cycle == 0 else { continue }
+            if !probe.running, let textVisible {
+                probe.running = true
+                Task { @MainActor in
+                    let seen = await textVisible(until)
+                    probe.found = probe.found || seen
+                    probe.running = false
+                }
+            }
+            // A cycle that moved nothing, twice in a row: nothing this sequence can do any more.
+            if let screenChanged {
+                let changed = screenChanged(cycleStart)
+                still = changed ? 0 : still + 1
+                cycleStart = HostClock.now()
+                if still >= 2 { return (true, "pressed \(i + 1) keys; stopped: the screen stopped changing, “\(until)” not seen") }
+            }
+        }
+        if probe.found { return (true, "pressed \(keys.count) keys; “\(until)” is on screen") }
+        let seen = await textVisible?(until) ?? false
+        return (true, "pressed \(keys.count) keys; “\(until)” " + (seen ? "is on screen" : "not seen yet"))
     }
 
     private func performAction(_ action: Action, modifiers: [String]) async -> (Bool, String) {
@@ -45,11 +161,13 @@ final class Executor {
             return await setValue(id, value)
         case let .click(x, y, button, count):
             await moveCursor(to: CGPoint(x: x, y: y))
+            guard canSend else { return (false, "interrupted") }
             click(at: CGPoint(x: x, y: y), button: button, count: max(1, count), flags: flags)
             return (true, "clicked")
         case let .clickElement(id, button, count):
             guard let c = center(of: id) else { return (false, "unknown element \(id)") }
             await moveCursor(to: c)
+            guard canSend else { return (false, "interrupted") }
             click(at: c, button: button, count: max(1, count), flags: flags)
             return (true, (count > 1 ? "double-clicked " : button == .right ? "right-clicked " : "clicked ") + id)
         case let .moveTo(x, y):
@@ -57,47 +175,64 @@ final class Executor {
             return (true, "moved")
         case let .type(text, into, submit):
             if let into, into.hasPrefix("v") {
-                _ = await press(into)
+                let result = await press(into)
+                guard result.0 else { return result }
                 try? await Task.sleep(for: .milliseconds(80))
             } else if let into {
                 guard let el = ax.element(for: into) else { return (false, "unknown element \(into)") }
                 if AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue) != .success {
-                    _ = await press(into)
+                    let result = await press(into)
+                    guard result.0 else { return result }
                 }
-                try? await Task.sleep(for: .milliseconds(60))
+                if el.attribute(kAXFocusedAttribute) as? Bool != true {
+                    try? await Task.sleep(for: .milliseconds(60))
+                }
+                guard el.attribute(kAXFocusedAttribute) as? Bool == true else { return (false, "Cannot confirm the target field has focus") }
             }
-            await type(text)
-            if submit { _ = key("return") }
+            guard canSend, await type(text), canSend else { return (false, "interrupted; check for partial text") }
+            if submit, !key("return") { return (false, "submission interrupted") }
             return (true, "typed \(text.count) chars" + (submit ? " and pressed return" : ""))
         case let .key(combo):
-            return key(combo) ? (true, "pressed \(combo)") : (false, "unknown key combo \(combo)")
+            let keys = KeyCombo.sequence(combo)
+            if keys.count <= 1 { return key(combo) ? (true, "pressed \(combo)") : (false, "unknown key combo \(combo)") }
+            if let bad = keys.first(where: { KeyCombo($0).flatMap { KeyCodes.code(for: $0.key) } == nil }) {
+                return (false, "unknown key combo \(bad)")
+            }
+            // Back to back with a short gap, so apps (and games) register each key; one settle after.
+            for (i, k) in keys.enumerated() {
+                guard canSend, key(k) else { return (false, "stopped after \(i) of \(keys.count) keys") }
+                if i + 1 < keys.count { try? await Task.sleep(for: .milliseconds(Self.keyGap)) }
+            }
+            return (true, "pressed \(keys.count) keys")
         case let .scroll(x, y, dx, dy):
             await moveCursor(to: CGPoint(x: x, y: y))
+            guard canSend else { return (false, "interrupted") }
             scroll(dx: dx, dy: dy)
             return (true, "scrolled")
         case let .drag(fx, fy, tx, ty):
-            await drag(from: CGPoint(x: fx, y: fy), to: CGPoint(x: tx, y: ty), flags: flags)
+            guard await drag(from: CGPoint(x: fx, y: fy), to: CGPoint(x: tx, y: ty), flags: flags) else { return (false, "drag interrupted") }
             return (true, "dragged")
         case let .select(ids):
             var done = 0
             for (i, id) in ids.enumerated() {
+                guard !Task.isCancelled else { return (false, "interrupted") }
                 guard let c = center(of: id) else { return (false, "unknown element \(id)" + (done > 0 ? " (selected \(done) before it)" : "")) }
                 await moveCursor(to: c)
+                guard canSend else { return (false, "selection interrupted") }
                 click(at: c, button: .left, count: 1, flags: i == 0 ? [] : .maskCommand)
                 done += 1
-                try? await Task.sleep(for: .milliseconds(40))
+                if done < ids.count { try? await Task.sleep(for: .milliseconds(40)) }
             }
             return (true, "selected \(done) items")
         case let .dragElements(from, to):
             guard let a = center(of: from) else { return (false, "unknown element \(from)") }
             guard let b = center(of: to) else { return (false, "unknown element \(to)") }
-            await drag(from: a, to: b, flags: flags)
+            guard await drag(from: a, to: b, flags: flags) else { return (false, "drag interrupted") }
             return (true, "dragged \(from) onto \(to)")
         case let .openApp(name):
             return await openApp(name)
         case let .openURL(url, app, newTab):
-            guard var u = URL(string: url) ?? URL(string: "https://" + url) else { return (false, "bad url") }
-            if u.scheme == nil, let fixed = URL(string: "https://" + url) { u = fixed }
+            guard let u = Tools.webURL(url) else { return (false, "bad url") }
             if !newTab, ["http", "https"].contains(u.scheme?.lowercased() ?? ""), let browser = Self.browserInFront(named: app) {
                 return await navigateInPlace(u, browser: browser)
             }
@@ -112,12 +247,24 @@ final class Executor {
                     return (false, "failed to open in \(app): \(error.localizedDescription)")
                 }
             }
-            NSWorkspace.shared.open(u)
+            guard NSWorkspace.shared.open(u) else { return (false, "The browser did not open the URL") }
             return (true, "opened \(u.absoluteString) in the default browser")
         }
     }
 
     // MARK: - Pointer
+
+    /// Dispatch inside an owned window only, without moving the desktop pointer.
+    func clickInView(_ view: NSView, point: CGPoint) -> Bool {
+        guard let window = view.window, view.bounds.contains(view.convert(point, from: nil)) else { return false }
+        for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) else { return false }
+            if type == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
+        }
+        return true
+    }
 
     /// Every event carries its modifiers explicitly: an event from our private source otherwise
     /// inherits the modifiers of the previous one, so text typed after ⌘A or ⌃⌘N went out as
@@ -134,6 +281,7 @@ final class Executor {
     }
 
     func moveCursor(to target: CGPoint) async {
+        guard canSend else { return }
         if keepPointer {
             if home == nil { home = currentCursor() }
             post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left))
@@ -152,6 +300,7 @@ final class Executor {
         // Slight arc, like a hand.
         let ctrl = CGPoint(x: (start.x + target.x) / 2 + (target.y - start.y) * 0.1, y: (start.y + target.y) / 2 - (target.x - start.x) * 0.1)
         for i in 1...steps {
+            guard canSend else { return }
             let t = Motion.easeInOut(Double(i) / Double(steps)), u = 1 - t
             let p = CGPoint(x: u * u * start.x + 2 * u * t * ctrl.x + t * t * target.x,
                             y: u * u * start.y + 2 * u * t * ctrl.y + t * t * target.y)
@@ -171,6 +320,7 @@ final class Executor {
     private func returnPointer() {
         guard let h = home else { return }
         home = nil
+        guard canSend else { return }
         post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: h, mouseButton: .left))
     }
 
@@ -205,17 +355,24 @@ final class Executor {
 
     /// Press, hold, move, hover over the target, release: drag-and-drop targets (Finder folders,
     /// list rows) only accept a drop after the pointer has rested on them.
-    private func drag(from: CGPoint, to: CGPoint, flags: CGEventFlags = []) async {
+    private func drag(from: CGPoint, to: CGPoint, flags: CGEventFlags = []) async -> Bool {
         func event(_ type: CGEventType, _ p: CGPoint) {
             post(CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: p, mouseButton: .left), flags: flags)
         }
         await moveCursor(to: from)
+        guard canSend else { return false }
+        var last = from
         event(.leftMouseDown, from)
+        defer { event(.leftMouseUp, last) }
         try? await Task.sleep(for: .milliseconds(120))
-        let steps = 30
+        // Short drags need fewer samples. Keep the hold and drop-target dwell for Finder.
+        let distance = hypot(to.x - from.x, to.y - from.y)
+        let steps = keepPointer ? Int(min(30, max(10, (distance / 25).rounded(.up)))) : 30
         for i in 1...steps {
+            guard canSend else { return false }
             let t = Motion.easeInOut(Double(i) / Double(steps))
             let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+            last = p
             event(.leftMouseDragged, p)
             onCursorMove?(p)
             try? await Task.sleep(for: .milliseconds(10))
@@ -223,10 +380,12 @@ final class Executor {
         // Rest on the target (a tiny wiggle keeps the drag session alive) before dropping.
         for dx in [1.0, -1.0, 0.0] {
             try? await Task.sleep(for: .milliseconds(90))
-            event(.leftMouseDragged, CGPoint(x: to.x + dx, y: to.y))
+            guard canSend else { return false }
+            last = CGPoint(x: to.x + dx, y: to.y)
+            event(.leftMouseDragged, last)
         }
         try? await Task.sleep(for: .milliseconds(120))
-        event(.leftMouseUp, to)
+        return canSend
     }
 
     // MARK: - AX
@@ -236,30 +395,36 @@ final class Executor {
         if id.hasPrefix("v") {
             guard let c = center(of: id) else { return (false, "\(id) is no longer on screen") }
             await moveCursor(to: c)
+            guard canSend else { return (false, "interrupted") }
             click(at: c, button: .left, count: 1)
             return (true, "clicked \(id)")
         }
         guard let el = ax.element(for: id) else { return (false, "unknown element \(id)") }
         let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
         if err == .success { return (true, "pressed \(id)") }
-        // No press action: click its centre.
+        // A timeout can mean that the press already took effect. Never dispatch it twice.
+        guard err == .actionUnsupported else { return (false, "AXPress unconfirmed; inspect current state before continuing") }
         guard let c = center(of: id) else { return (false, "AXPress failed: \(err.rawValue)") }
         await moveCursor(to: c)
+        guard canSend else { return (false, "interrupted") }
         click(at: c, button: .left, count: 1)
         return (true, "clicked \(id) (AXPress failed: \(err.rawValue))")
     }
 
     // MARK: - Keyboard
 
-    private func type(_ text: String) async {
+    private func type(_ text: String) async -> Bool {
         let units = Array(text.utf16)
         var i = 0
         while i < units.count {
+            guard canSend else { return false }
             // Newlines and tabs go through as real keys so editors behave.
             if units[i] == 10 || units[i] == 13 { _ = key("return"); i += 1; continue }
             if units[i] == 9 { _ = key("tab"); i += 1; continue }
             var j = i
             while j < units.count, j - i < 16, units[j] != 10, units[j] != 13, units[j] != 9 { j += 1 }
+            // A surrogate pair is one character even at the event size boundary.
+            if j < units.count, (0xd800...0xdbff).contains(units[j-1]) { j -= 1 }
             var chunk = Array(units[i..<j])
             let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true)
             down?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
@@ -267,13 +432,28 @@ final class Executor {
             up?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
             post(down); post(up)
             i = j
-            try? await Task.sleep(for: .milliseconds(4))
+            if i < units.count { try? await Task.sleep(for: .milliseconds(4)) }
         }
+        return true
     }
 
     @discardableResult
-    func key(_ combo: String) -> Bool {
+    func key(_ combo: String, in responder: NSView? = nil) -> Bool {
         guard let combo = KeyCombo(combo), let code = KeyCodes.code(for: combo.key) else { return false }
+        if let responder {
+            // An app-owned web view receives AppKit events directly. Never post these globally.
+            let codes: [String: UInt32] = ["up": 0xf700, "down": 0xf701, "left": 0xf702, "right": 0xf703]
+            guard let value = codes[combo.key], let scalar = UnicodeScalar(value), let window = responder.window else { return false }
+            let text = String(scalar)
+            for type: NSEvent.EventType in [.keyDown, .keyUp] {
+                guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [.function, .numericPad],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code) else { return false }
+                if type == .keyDown { responder.keyDown(with: event) } else { responder.keyUp(with: event) }
+            }
+            return true
+        }
+        guard canSend else { return false }
         let d = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
         let u = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
         post(d, flags: combo.flags); post(u, flags: combo.flags)
@@ -328,41 +508,69 @@ final class Executor {
         }
         if let lo, let hi, hi > lo {
             guard let target = Self.parseValue(value, min: lo, max: hi) else { return (false, "can't read \"\(value)\" as a value between \(lo) and \(hi)") }
+            guard target.isFinite, target >= lo, target <= hi else { return (false, "value outside control range") }
+            if role == "AXSlider", Self.isSettable(el, kAXValueAttribute) {
+                let status = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: target))
+                if status == .success || status == .cannotComplete {
+                    for ms in [0, 16, 32, 48] {
+                        if ms != 0 { try? await Task.sleep(for: .milliseconds(ms)) }
+                        guard !Task.isCancelled else { return (false, "interrupted") }
+                        if let actual = Self.number(el.attribute(kAXValueAttribute)), abs(actual - target) <= (hi - lo) * 0.005 {
+                            return (true, "confirmed \(value)")
+                        }
+                    }
+                    return (false, "could not confirm slider value; check current state")
+                }
+            }
             let fraction = max(0, min(1, (target - lo) / (hi - lo)))
             guard var frame = el.frame, frame.width > 2 else { return (false, "\(id) has no position on screen") }
             // Hover first: video players reveal their controls (and the real bar) on mouse-over.
             await moveCursor(to: CGPoint(x: frame.midX, y: frame.midY))
             try? await Task.sleep(for: .milliseconds(300))
-            frame = el.frame ?? frame
+            guard canSend, let currentFrame = el.frame else { return (false, "slider interrupted") }
+            frame = currentFrame
             let point = CGPoint(x: frame.minX + fraction * frame.width, y: frame.midY)
             await moveCursor(to: point)
+            guard canSend else { return (false, "slider interrupted") }
             click(at: point, button: .left, count: 1)
-            try? await Task.sleep(for: .milliseconds(250))
-            let now = Self.number(el.attribute(kAXValueAttribute))
-            let text = el.attribute(kAXValueDescriptionAttribute) as? String
-            if let now, abs(now - target) > (hi - lo) * 0.02,
-               Self.isSettable(el, kAXValueAttribute),
-               AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: target)) == .success {
-                return (true, "set to \(value) (directly)")
+            var now: Double?
+            for delay in [20, 30, 50, 70, 80] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled else { return (false, "interrupted") }
+                now = Self.number(el.attribute(kAXValueAttribute))
+                if let now, abs(now - target) <= (hi - lo) * 0.02 { break }
             }
-            return (true, "clicked the \(role.dropFirst(2).lowercased()) at \(Int(fraction * 100))%; now " + (text ?? now.map { "\($0)" } ?? "unknown"))
+            guard let now, abs(now - target) <= (hi - lo) * 0.02 else { return (false, "slider result unverified; inspect current state") }
+            return (true, "confirmed \(now)")
         }
         if role == "AXCheckBox" || role == "AXSwitch" || role == "AXRadioButton" {
-            let want = ["on", "true", "yes", "1", "checked"].contains(value.lowercased())
-            let isOn = (Self.number(el.attribute(kAXValueAttribute)) ?? 0) != 0
-            if want != isOn { return await press(id) }
+            guard let want = UIElementInfo.checkedState(value), let state = Self.number(el.attribute(kAXValueAttribute)),
+                  state == 0 || state == 1 else { return (false, "unknown switch value or state") }
+            let isOn = state == 1
+            if want != isOn {
+                let result = await press(id)
+                guard result.0 else { return result }
+                for delay in [0, 16, 32, 48] {
+                    if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+                    guard canSend else { return (false, "interrupted") }
+                    if Self.number(el.attribute(kAXValueAttribute)) == (want ? 1 : 0) { return (true, "confirmed \(value)") }
+                }
+                return (false, "switch change unverified; inspect current state")
+            }
             return (true, "already \(want ? "on" : "off")")
         }
-        if Self.isSettable(el, kAXValueAttribute),
-           AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFString) == .success {
-            return (true, "set to \"\(value.prefix(60))\"")
+        if Self.isSettable(el, kAXValueAttribute) {
+            let status = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFString)
+            guard status == .success || status == .cannotComplete,
+                  el.attribute(kAXValueAttribute) as? String == value else { return (false, "field value unverified; inspect current state") }
+            return (true, "confirmed field value")
         }
         // A field that refuses AXValue: focus it, select all, type.
         AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         try? await Task.sleep(for: .milliseconds(60))
-        _ = key("cmd+a")
-        await type(value)
-        return (true, "typed \"\(value.prefix(60))\"")
+        guard canSend, el.attribute(kAXFocusedAttribute) as? Bool == true, key("cmd+a"), await type(value),
+              el.attribute(kAXValueAttribute) as? String == value else { return (false, "field update interrupted or unverified") }
+        return (true, "confirmed field value")
     }
 
     /// "1:20 of 25:31" → (80, 1531): how players phrase a position in a time range.
@@ -447,7 +655,7 @@ final class Executor {
         if windows.isEmpty, let appURL = browser.bundleURL {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
-            _ = try? await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config)
+            guard (try? await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config)) != nil else { return (false, "Browser failed to open the page") }
             return (true, "opened \(url.absoluteString) in a new \(browser.localizedName ?? "browser") window")
         }
         // Reading each window's page is AX work: bounded, so a busy browser can't stall it.
@@ -470,25 +678,27 @@ final class Executor {
             let el = f as! AXUIElement
             return ["AXTextField", "AXComboBox", "AXSearchField", "AXTextArea"].contains(el.attribute(kAXRoleAttribute) as? String ?? "") ? el : nil
         }
-        if let field = Self.addressField(in: window) {
+        guard canSend else { return (false, "navigation interrupted") }
+        let address = Self.addressField(in: window)
+        if let field = address {
             AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             try? await Task.sleep(for: .milliseconds(60))
         }
-        if focusedTextField() == nil {
-            _ = key("cmd+l")
+        if address == nil || focusedTextField() != address {
+            guard key("cmd+l") else { return (false, "navigation interrupted") }
             try? await Task.sleep(for: .milliseconds(150))
         }
-        guard let field = focusedTextField() else { return (false, "couldn't put the cursor in the address bar") }
-        _ = key("cmd+a")
+        guard let field = focusedTextField(), address == nil || field == address, key("cmd+a") else { return (false, "couldn't put the cursor in the address bar") }
         try? await Task.sleep(for: .milliseconds(30))
-        await type(url.absoluteString)
+        guard focusedTextField() == field, await type(url.absoluteString) else { return (false, "navigation interrupted") }
         try? await Task.sleep(for: .milliseconds(80))
+        guard canSend, focusedTextField() == field else { return (false, "address bar lost focus") }
         // Chromium completes inline (the completion is selected after the caret): drop it so
         // exactly this address loads. With nothing selected a delete would only beep.
         if let selected = field.attribute(kAXSelectedTextAttribute) as? String, !selected.isEmpty {
             _ = key("forwarddelete")
         }
-        _ = key("return")
+        guard key("return") else { return (false, "navigation interrupted") }
         return (true, "opened \(url.absoluteString) in the current tab")
     }
 

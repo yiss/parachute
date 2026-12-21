@@ -9,6 +9,18 @@ import ParachuteKit
 @MainActor
 enum KeyboardGuard {
     static func problem(for action: Action) -> String? {
+        if case .key(let combo) = action {
+            let keys = KeyCombo.sequence(combo)
+            if keys.count > 1 {
+                // The entire sequence is validated against the same pre-dispatch state. Repeated
+                // keys only need one AX/menu inspection per distinct combo.
+                var checked: Set<String> = []
+                for key in keys where checked.insert(key).inserted {
+                    if let error = problem(for: .key(combo: key)) { return error }
+                }
+                return nil
+            }
+        }
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return nil }
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(appEl, 0.3)
@@ -31,6 +43,9 @@ enum KeyboardGuard {
         case let .key(combo):
             guard let parsed = KeyCombo(combo) else { return nil }
             let key = parsed.key, mods = parsed.modifiers
+            if browsers.contains(app.bundleIdentifier ?? ""), devTools.contains(where: { $0 == (key, mods) }) {
+                return "refused: a browser's developer tools are off limits (no scripts); work through the page itself."
+            }
             if mods.contains(.command) {
                 if let item = menuItem(appEl, key: key, mods: mods), !item.enabled {
                     return "refused (would beep): “\(item.title)” (\(combo)) is unavailable right now" + (isFinder && item.title.localizedCaseInsensitiveContains("selection") ? "; select the files first." : ".")
@@ -50,6 +65,14 @@ enum KeyboardGuard {
             return nil
         }
     }
+
+    private static let browsers: Set<String> = ["com.google.Chrome", "com.apple.Safari", "org.mozilla.firefox", "com.microsoft.edgemac",
+                                                "company.thebrowser.Browser", "com.brave.Browser"]
+    /// Developer tools, the console, the element inspector and the page source.
+    private static let devTools: [(String, Set<KeyCombo.Modifier>)] = [
+        ("i", [.option, .command]), ("j", [.option, .command]), ("c", [.option, .command]), ("u", [.option, .command]),
+        ("c", [.shift, .command]), ("f12", []),
+    ]
 
     private static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField", "AXWebArea"]
 

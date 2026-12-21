@@ -45,6 +45,19 @@ func summary(_ events: [LLMEvent]) -> [String] {
 }
 
 @Suite struct StreamAssemblerTests {
+    @Test func readOnlySummaryReachesTheUserExactlyOnce() {
+        let answer = "Read the balance from the screen: $73 remaining."
+        let done = ToolCall(index: 0, callID: "result", name: "done", args: .object(["summary": .string(answer)]), rawArgs: "{}")
+        var turn = AssistantTurn(toolCalls: [done])
+        #expect(turn.answerInSummary(for: "What's the remaining balance?") == answer)
+        #expect(turn.answerInSummary(for: "Open the balance sheet") == nil)
+        turn.content = "$73"
+        #expect(turn.answerInSummary(for: "What's the remaining balance?") == nil)
+        turn.content = ""
+        turn.toolCalls.insert(ToolCall(index: 0, callID: "say", name: "say", args: .object([:]), rawArgs: "{}"), at: 0)
+        #expect(turn.answerInSummary(for: "What's the remaining balance?") == nil)
+    }
+
     @Test func interleavedParallelCallsAreEmittedWhenEachCloses() throws {
         let (turn, events) = try replay(fixture("interleaved"))
         let calls = events.compactMap { if case .toolCall(let c) = $0 { c.name } else { nil } }

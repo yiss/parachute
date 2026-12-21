@@ -200,8 +200,13 @@ enum TextReader {
     }
 
     static func read(image: CGImage, imageFrame: CGRect, regions: [CGRect], minConfidence: Float, options: Options) -> [TextNode] {
+        readChecked(image: image, imageFrame: imageFrame, regions: regions, minConfidence: minConfidence, options: options) ?? []
+    }
+
+    /// nil means recognition failed. An empty result is a successful read of a blank region.
+    static func readChecked(image: CGImage, imageFrame: CGRect, regions: [CGRect], minConfidence: Float = 0.4, options: Options = Options()) -> [TextNode]? {
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-        guard imageFrame.width > 0, imageFrame.height > 0, !bounds.isEmpty else { return [] }
+        guard imageFrame.width > 0, imageFrame.height > 0, !bounds.isEmpty else { return nil }
         let sx = bounds.width / imageFrame.width, sy = bounds.height / imageFrame.height
         // Regions in image pixels (top-left origin).
         let rois: [CGRect] = regions.compactMap { r in
@@ -219,14 +224,15 @@ enum TextReader {
         let together = rois.count > 1 && area >= options.unionFraction * union.width * union.height
         var raw: [RawLine] = []
         for roi in together ? [union] : rois {
-            raw += recognize(image, roi: roi, minConfidence: minConfidence, languageCorrection: options.languageCorrection)
+            guard !Task.isCancelled, let found = recognize(image, roi: roi, minConfidence: minConfidence, languageCorrection: options.languageCorrection) else { return nil }
+            raw += found
         }
         if together { raw.removeAll { line in !rois.contains { $0.contains(CGPoint(x: line.rect.midX, y: line.rect.midY)) } } }
         guard !raw.isEmpty else { return [] }
 
         // Luminance around the lines, for splitting them and spotting buttons.
         let reach = raw.reduce(CGRect.null) { $0.union($1.rect.insetBy(dx: -($1.rect.height * 2.5 + 6), dy: -($1.rect.height * 1.2 + 5))) }
-        guard let gray = GrayImage(image, rect: reach.intersection(bounds)) else { return [] }
+        guard let gray = GrayImage(image, rect: reach.intersection(bounds)) else { return nil }
 
         var lines: [Line] = []
         for r in raw {
@@ -270,14 +276,14 @@ enum TextReader {
     }
 
     /// One Vision request over `roi` (image pixels, top-left origin).
-    static func recognize(_ image: CGImage, roi: CGRect, minConfidence: Float, languageCorrection: Bool) -> [RawLine] {
+    static func recognize(_ image: CGImage, roi: CGRect, minConfidence: Float, languageCorrection: Bool) -> [RawLine]? {
         let w = CGFloat(image.width), h = CGFloat(image.height)
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = languageCorrection
         request.regionOfInterest = CGRect(x: roi.minX / w, y: 1 - roi.maxY / h, width: roi.width / w, height: roi.height / h)
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do { try handler.perform([request]) } catch { return [] }
+        do { try handler.perform([request]) } catch { return nil }
         return (request.results ?? []).compactMap { observation in
             guard let candidate = observation.topCandidates(1).first, candidate.confidence >= minConfidence else { return nil }
             var line = RawLine(candidate: candidate, rect: .zero, roi: roi)

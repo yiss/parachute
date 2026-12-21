@@ -16,6 +16,10 @@ final class VisionHub: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private let tickQueue = DispatchQueue(label: "app.parachute.vision.tick", qos: .userInteractive)
     private var loggedDirty = false
+    private var events: [(display: DisplayID, time: Double, text: String)] = []
+    private var scrolls: [(display: DisplayID, time: Double, pixels: CGRect, dy: Double)] = []
+    private var lastPrefetch: [DisplayID: Double] = [:]
+    var onDirty: (@Sendable (DisplayID) -> Void)?
     /// Called (on a background queue) for every encoded keyframe — full frames and images of only
     /// the changed regions — with the display's frame in global points.
     var onKeyframe: (@Sendable (Keyframe, CGRect) -> Void)?
@@ -28,13 +32,14 @@ final class VisionHub: @unchecked Sendable {
         engine = VisionEngine(config: config)
         engine.onKeyframe = { [weak self] kf in
             guard let self else { return }
-            let frame = self.lock.withLock { self.displayFrames[kf.display] } ?? .zero
+            guard let frame = self.lock.withLock({ self.displayFrames[kf.display] }) else { return }
             self.onKeyframe?(kf, frame)
         }
     }
 
     /// Capture queue, synchronously while SCK hands over the buffer.
     func push(_ pb: CVPixelBuffer, display: DisplayID, time: Double, dirty: [CGRect], displayFrame: CGRect) {
+        guard engine.isActive else { return }
         let width = Double(CVPixelBufferGetWidth(pb)), height = Double(CVPixelBufferGetHeight(pb))
         var rects = dirty
         // SCK documents dirty rects in pixels; if they come in display pixels rather than the
@@ -45,24 +50,64 @@ final class VisionHub: @unchecked Sendable {
             rects = rects.map { CGRect(x: $0.minX * s, y: $0.minY * s, width: $0.width * s, height: $0.height * s) }
             if !loggedDirty { loggedDirty = true; AppLog.write("vision: dirty rects scaled by \(s) (buffer \(width)x\(height))") }
         }
-        lock.withLock { displayFrames[display] = displayFrame }
-        record(engine.push(pb, display: display, time: time, dirty: rects))
+        let first = lock.withLock { () -> Bool in
+            let changed = displayFrames[display] != displayFrame
+            displayFrames[display] = displayFrame
+            return changed
+        }
+        if first { engine.removeDisplay(display) }
+        let updates = engine.push(pb, display: display, time: time, dirty: rects)
+        record(updates)
+        if first { onDirty?(display) }
     }
 
     private func record(_ events: [VisionEvent]) {
         guard !events.isEmpty else { return }
+        var refresh: Set<DisplayID> = []
         lock.withLock {
             for e in events {
                 switch e {
                 case let .changed(d, t, _, _), let .scrolled(d, t, _, _), let .appeared(d, t, _):
                     lastChange[d] = max(lastChange[d] ?? 0, t)
+                    if t - (lastPrefetch[d] ?? 0) > 0.5 { refresh.insert(d); lastPrefetch[d] = t }
+                    switch e {
+                    case .scrolled(_, _, let region, let dy):
+                        scrolls.append((d, t, region, dy))
+                        if scrolls.count > 16 { scrolls.removeFirst(scrolls.count - 16) }
+                        if self.events.last?.display != d || self.events.last?.text != "scroll dy=\(Int(dy))" {
+                            self.events.append((d, t, "scroll dy=\(Int(dy))"))
+                        }
+                    case .appeared(_, _, let r): self.events.append((d, t, "region appeared at \(Int(r.minX)),\(Int(r.minY)) (source pixels)"))
+                    default: break
+                    }
                 case let .settled(d, t):
                     lastSettled[d] = t
+                    refresh.insert(d)
                 default:
                     break
                 }
             }
+            if self.events.count > 16 { self.events.removeFirst(self.events.count - 16) }
         }
+        for display in refresh { onDirty?(display) }
+    }
+
+    func recentEvents(display: DisplayID, since: Double) -> [String] {
+        let start = max(since, HostClock.now() - 5)
+        return lock.withLock { events.filter { $0.display == display && $0.time > start }.suffix(4).map(\.text) }
+    }
+
+    func scrollTime(display: DisplayID, near point: CGPoint, dy: Double, since: Double) -> Double? {
+        guard let target = pixels(CGRect(x: point.x - 8, y: point.y - 8, width: 16, height: 16), display: display) else { return nil }
+        return lock.withLock {
+            scrolls.first { $0.display == display && $0.time >= since && $0.dy * dy > 0 && $0.pixels.intersects(target) }?.time
+        }
+    }
+
+    func pixels(_ region: CGRect, display: DisplayID) -> CGRect? {
+        guard let frame = displayFrame(display), !frame.isEmpty, let size = engine.observation(display: display)?.tiles.size else { return nil }
+        return region.offsetBy(dx: -frame.minX, dy: -frame.minY)
+            .applying(CGAffineTransform(scaleX: size.width / frame.width, y: size.height / frame.height))
     }
 
     func setActive(_ active: Bool) {
@@ -79,11 +124,15 @@ final class VisionHub: @unchecked Sendable {
         } else if !active {
             timer?.cancel()
             timer = nil
+            lock.withLock {
+                displayFrames = [:]; lastPrefetch = [:]; lastChange = [:]; lastSettled = [:]; events = []; scrolls = []
+            }
+            engine.resetSession()
         }
     }
 
-    func noteAction(display: DisplayID?) {
-        engine.noteAction(display: display, time: HostClock.now())
+    func noteAction(display: DisplayID, time: Double, target: CGRect?) {
+        engine.noteAction(display: display, time: time, target: target.flatMap { pixels($0, display: display) })
     }
 
     /// Has the display changed since `time` (host seconds)?
@@ -91,12 +140,14 @@ final class VisionHub: @unchecked Sendable {
         lock.withLock { (lastChange[display] ?? 0) > time }
     }
 
-    /// Whether the screen has settled after `since` (any display when `display` is nil).
-    func isSettled(display: DisplayID?, since: Double) -> Bool {
-        lock.withLock {
-            if let display { return (lastSettled[display] ?? 0) >= since }
-            return lastSettled.values.contains { $0 >= since }
-        }
+    func changed(display: DisplayID, in region: CGRect, since time: Double) -> Bool {
+        guard !region.isEmpty, let pixels = pixels(region, display: display),
+              let last = engine.lastChange(display: display, pixels: pixels) else { return true }
+        return last > time
+    }
+
+    func isSettled(display: DisplayID, since: Double) -> Bool {
+        lock.withLock { (lastSettled[display] ?? 0) >= max(since, lastChange[display] ?? 0) }
     }
 
     /// Keyframes of `display` after keyframe `after`, oldest first, ending with one that reflects

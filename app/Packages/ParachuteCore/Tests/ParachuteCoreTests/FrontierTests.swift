@@ -57,6 +57,38 @@ import Testing
         #expect(Prompt.renderAXFocused(s, targets: FocusTargets([]), budget: 20) == Prompt.renderAX(s))
     }
 
+    @Test func viewTracksWhatWasShownEvenWithoutPixelChanges() {
+        let s = snap((1...120).map { el("a\($0)", "Button", $0 == 120 ? "Export invoice" : "Document \($0)", depth: 0) })
+        let initial = Prompt.graphView(s, targets: FocusTargets([]))
+        let next = Prompt.graphView(s, targets: FocusTargets(["Click Export invoice"]))
+        #expect(!initial.snapshot.elements.contains { $0.id == "a120" })
+        #expect(next.update(from: initial).contains("a120 Button"))
+        #expect(next.update(from: next) == "[ax] unchanged")
+        #expect(!initial.update(from: next).contains("- a120"))
+    }
+
+    @Test func sameTitleWindowSwitchAndReparentAlwaysRefresh() {
+        var s = snap(finder(files: 3))
+        let before = Prompt.graphView(s, targets: FocusTargets([]))
+        s.windowID = "other"
+        let other = Prompt.graphView(s, targets: FocusTargets([]))
+        #expect(other.update(from: before) == other.text)
+        s.elements[1].depth = 0
+        let moved = Prompt.graphView(s, targets: FocusTargets([]))
+        #expect(moved.update(from: other) == moved.text)
+    }
+
+    @Test func textOnlyCompactionRestoresOneFreshView() {
+        var conv = Conversation(systemPrompt: Prompt.system + Prompt.intentGuidance + Prompt.textOnlyNote)
+        conv.appendUser("Export invoice")
+        conv.appendNote("[ax] obsolete control")
+        conv.compactEpoch(note: "[current state]")
+        conv.appendNote(Prompt.nextDecision(request: "Export invoice", outstanding: ["Find file"]))
+        let encoded = String(decoding: conv.serialize(), as: UTF8.self)
+        #expect(conv.imageCount == 0 && conv.epoch == 1)
+        #expect(encoded.contains("[next] Find file") && !encoded.contains("obsolete control"))
+    }
+
     @Test func keepsInvoicesAndCollapsesTheRest() {
         let s = snap(finder())
         #expect(s.elements.count > 190)

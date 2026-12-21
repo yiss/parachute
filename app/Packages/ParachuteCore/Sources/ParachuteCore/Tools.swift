@@ -17,11 +17,12 @@ public enum Tools {
         ("select", "Select several items at once (files, list rows): clicks the first, ⌘-clicks the others. Use it before New Folder with Selection, a drag or a menu command on all of them.",
          #""ids":{"type":"array","items":{"type":"string"}},\#(act)"#, ["ids"]),
         ("type_text", "Type into the focused field, or into field `into` (focused first). `submit: true` presses Return after.", #""text":{"type":"string"},"into":{"type":"string"},"submit":{"type":"boolean"},\#(act)"#, ["text"]),
-        ("key", "Key combo, e.g. cmd+t, return, esc, space.", #""combo":{"type":"string"},\#(act)"#, ["combo"]),
+        ("key", "Key combo, e.g. cmd+t, return, esc, space; or several pressed in order, separated by spaces (\"down down return\"). `repeat` presses the whole sequence that many times, quickly. `until`: text that ends the run as soon as it shows on screen (checked here after each sequence; the run also stops if the screen stops changing), so a whole game or list fits in one call.",
+         #""combo":{"type":"string"},"repeat":{"type":"integer"},"until":{"type":"string"},\#(act)"#, ["combo"]),
         ("scroll", "Scroll at pixel x,y (of `frame`, default latest full frame) by dy screen pages (fractions ok; >0 down).",
          #""x":{"type":"number"},"y":{"type":"number"},"frame":{"type":"string"},"dx":{"type":"number"},"dy":{"type":"number"},"display":{"type":"integer"},\#(act)"#, ["x", "y", "dy"]),
-        ("drag", "Drag element `from` onto element `to` (e.g. a file onto a folder; all selected files move with it), or between pixel points.",
-         #""from":{"type":"string"},"to":{"type":"string"},"from_x":{"type":"number"},"from_y":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"display":{"type":"integer"},\#(act)"#,
+        ("drag", "Drag from one element to another, between pixel points, or across a bounding box. For one shape, box:[centerX,centerY,width,height] drags from top left to bottom right. Optional polar:[distance,angleDegrees] offsets that center, clockwise from right.",
+         #""from":{"type":"string"},"to":{"type":"string"},"from_x":{"type":"number"},"from_y":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"box":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"polar":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"display":{"type":"integer"},\#(act)"#,
          []),
         ("open_app", "Launch or activate an app.", #""name":{"type":"string"},\#(act)"#, ["name"]),
         ("open_url", "Go to a web address by typing it in the browser's address bar (current tab; `new_tab: true` only if the user asks), or open it in `app`.", #""url":{"type":"string"},"app":{"type":"string"},"new_tab":{"type":"boolean"},\#(act)"#, ["url"]),
@@ -43,16 +44,34 @@ public enum Tools {
     public static let names: [String] = defs.map(\.0)
 
     /// The tools array, serialized once and reused byte-for-byte in every request.
-    public static let json: String = JSON.array(defs.map { name, description, properties, required in
-        var function: [(String, String)] = [("name", JSON.quote(name))]
-        if let description { function.append(("description", JSON.quote(description))) }
-        function.append(("parameters", JSON.object([
-            ("type", JSON.quote("object")),
-            ("properties", "{" + properties + "}"),
-            ("required", JSON.array(required.map(JSON.quote))),
-        ])))
-        return JSON.object([("type", JSON.quote("function")), ("function", JSON.object(function))])
-    })
+    public static let json: String = schema(names: Set(names))
+
+    /// A compact view of the same steps/drag/click grammar for shape editors. The LLM
+    /// states every control ID, box and optional offset. One entry is exactly one gesture.
+    public static let shapeBatchLimit = 32
+    public static let shapeTools = #"""
+    [{"type":"function","function":{"name":"steps","description":"Click named controls or drag bounding boxes using the currently selected shape. Do a group of related edits, then inspect the screenshot.","parameters":{"type":"object","required":["steps"],"properties":{"steps":{"type":"array","minItems":1,"maxItems":\#(shapeBatchLimit),"items":{"type":"object","required":["tool"],"properties":{
+    "tool":{"type":"string","enum":["click","drag"]},
+    "id":{"type":"string","description":"For click: exact tool, style or color ID shown on the screen map."},
+    "box":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"For drag: [centerX,centerY,width,height] of ONE shape in pixels."},
+    "polar":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"Optional [radius,angleDegrees] offset from box center, clockwise from right. Use distinct angles for a radial layout."}
+    }}}}}}},
+    {"type":"function","function":{"name":"done","description":"Finish after checking the screenshot.","parameters":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}}]
+    """#
+
+    /// Constrain a session to a subset of the same tools and argument types.
+    public static func schema(names: Set<String>) -> String {
+        JSON.array(defs.filter { names.contains($0.0) }.map { name, description, properties, required in
+            var function: [(String, String)] = [("name", JSON.quote(name))]
+            if let description { function.append(("description", JSON.quote(description))) }
+            function.append(("parameters", JSON.object([
+                ("type", JSON.quote("object")),
+                ("properties", "{" + properties + "}"),
+                ("required", JSON.array(required.map(JSON.quote))),
+            ])))
+            return JSON.object([("type", JSON.quote("function")), ("function", JSON.object(function))])
+        })
+    }
 }
 
 /// An action decided by the model, not yet assigned an id.
@@ -69,6 +88,8 @@ public struct PlannedAction: Sendable, Equatable {
     public var label: String
     /// Keys held during a click or drag.
     public var modifiers: [String] = []
+    /// A key run stops once this text shows on screen.
+    public var until: String? = nil
 
     public var usesImageCoordinates: Bool {
         switch action {
@@ -96,7 +117,7 @@ public struct PlannedAction: Sendable, Equatable {
         default:
             converted = action
         }
-        return ActionRequest(id: id, action: converted, expect: expect, label: label, modifiers: modifiers)
+        return ActionRequest(id: id, action: converted, expect: expect, label: label, modifiers: modifiers, until: until)
     }
 }
 
@@ -154,7 +175,7 @@ public enum Step: Sendable, Equatable {
         func str(_ f: String) -> String? {
             switch a[f] {
             case .string(let s): s
-            case .number(let n): n == n.rounded() ? String(Int(n)) : String(n)
+            case .number(let n): Int(exactly: n).map(String.init) ?? String(n)
             default: nil
             }
         }
@@ -167,8 +188,32 @@ public enum Step: Sendable, Equatable {
             guard let n = num(f) else { throw .field(tool: tool, field: f) }
             return n
         }
-        let display = num("display").map { DisplayID($0) }
+        let display = num("display").flatMap { DisplayID(exactly: $0) }
+        if a["display"] != nil && display == nil { throw .field(tool: tool, field: "display") }
         let frame: UInt64? = str("frame").flatMap { UInt64($0.trimmingCharacters(in: CharacterSet(charactersIn: "fF# "))) }
+        if a["frame"] != nil && frame == nil { throw .field(tool: tool, field: "frame") }
+        if tool == "click" {
+            if a["id"] != nil {
+                guard let raw = str("id"), !raw.trimmingCharacters(in: CharacterSet(charactersIn: "# ")).isEmpty,
+                      a["x"] == nil, a["y"] == nil else { throw .field(tool: tool, field: "id") }
+            }
+            if a["count"] != nil {
+                guard let n = num("count"), (1...3).contains(n), n.rounded() == n else { throw .field(tool: tool, field: "count") }
+            }
+            if a["button"] != nil, MouseButton(rawValue: str("button") ?? "") == nil { throw .field(tool: tool, field: "button") }
+        }
+        if a["modifiers"] != nil {
+            guard tool == "click" || tool == "drag" else { throw .field(tool: tool, field: "modifiers") }
+            let names: [String]
+            switch a["modifiers"] {
+            case .array(let keys): names = keys.map { $0.stringValue?.lowercased() ?? "" }
+            case .string(let raw): names = raw.lowercased().split(whereSeparator: { "+, ".contains($0) }).map(String.init)
+            default: throw .field(tool: tool, field: "modifiers")
+            }
+            guard names.allSatisfy({ ["cmd", "command", "ctrl", "control", "option", "alt", "shift", "fn"].contains($0) }) else {
+                throw .field(tool: tool, field: "modifiers")
+            }
+        }
         func act(_ action: Action, _ defaultLabel: String) -> Step {
             let label = str("label").flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } ?? defaultLabel
             let expect = str("expect").flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
@@ -186,7 +231,7 @@ public enum Step: Sendable, Equatable {
             var pid = str("id") ?? ""
             if pid.hasPrefix("#") { pid.removeFirst() }
             let count = num("count").map { Int(min(3, max(1, $0))) } ?? 1
-            let button: MouseButton = str("button") == "right" ? .right : .left
+            let button = MouseButton(rawValue: str("button") ?? "left") ?? .left
             let plain = count == 1 && button == .left && a["modifiers"] == nil
             // A plain click presses the element; anything else is a real pointer click on it.
             self = act(plain ? .press(id: pid) : .clickElement(id: pid, button: button, count: count), "Clicking")
@@ -206,12 +251,13 @@ public enum Step: Sendable, Equatable {
         case "select":
             guard case .array(let items)? = a["ids"] else { throw .field(tool: tool, field: "ids") }
             let ids = items.compactMap { if case .string(let s) = $0 { s.trimmingCharacters(in: CharacterSet(charactersIn: "# ")) } else { nil } }
-            guard !ids.isEmpty else { throw .field(tool: tool, field: "ids") }
+            guard !ids.isEmpty, ids.count == items.count, ids.allSatisfy({ !$0.isEmpty }), Set(ids).count == ids.count else { throw .field(tool: tool, field: "ids") }
             self = act(.select(ids: ids), "Selecting")
         case "type_text":
             guard let text = str("text") else { throw .field(tool: tool, field: "text") }
             var into = str("into")
             if into?.hasPrefix("#") == true { into?.removeFirst() }
+            if a["into"] != nil && (into ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { throw .field(tool: tool, field: "into") }
             let submit: Bool = switch a["submit"] {
             case .bool(let b): b
             case .string(let s): s.lowercased() == "true"
@@ -219,9 +265,35 @@ public enum Step: Sendable, Equatable {
             }
             self = act(.type(text: text, into: into?.isEmpty == true ? nil : into, submit: submit), "Typing")
         case "key":
-            self = act(.key(combo: try reqStr("combo")), "Pressing keys")
+            let until = str("until").flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+            var step = act(.key(combo: Self.keySequence(try reqStr("combo"), repeat: num("repeat"), max: until == nil ? Self.maxKeys : Self.maxKeysUntil)), "Pressing keys")
+            if case .act(let id, var plan) = step, let until { plan.until = until; step = .act(callID: id, plan) }
+            self = step
         case "scroll":
-            self = act(.scroll(x: try reqNum("x"), y: try reqNum("y"), dx: num("dx") ?? 0, dy: num("dy") ?? 0), "Scrolling")
+            let dx = num("dx"), dy = num("dy")
+            guard (a["dx"] == nil || dx != nil), (a["dy"] == nil || dy != nil),
+                  abs(dx ?? 0) <= 10, abs(dy ?? 0) <= 10, dx ?? 0 != 0 || dy ?? 0 != 0 else {
+                throw .field(tool: tool, field: "scroll distance (up to 10 pages)")
+            }
+            self = act(.scroll(x: try reqNum("x"), y: try reqNum("y"), dx: dx ?? 0, dy: dy ?? 0), "Scrolling")
+        case "drag" where a["box"] != nil || a["polar"] != nil:
+            guard ["from", "to", "from_x", "from_y", "to_x", "to_y"].allSatisfy({ a[$0] == nil }),
+                  case .array(let items)? = a["box"], items.count == 4,
+                  var cx = Self.number(items[0]), var cy = Self.number(items[1]),
+                  let w = Self.number(items[2]), let h = Self.number(items[3]),
+                  w >= 1, h >= 1 else { throw .field(tool: tool, field: "box") }
+            if let offset = a["polar"] {
+                guard case let .array(values) = offset, values.count == 2,
+                      let distance = Self.number(values[0]), (0...65536).contains(distance),
+                      let angle = Self.number(values[1]), abs(angle) <= 360 else { throw .field(tool: tool, field: "polar") }
+                let radians = angle * .pi / 180
+                cx += (distance * cos(radians)).rounded()
+                cy += (distance * sin(radians)).rounded()
+            }
+            guard cx >= w/2, cy >= h/2, cx + w/2 <= 65536, cy + h/2 <= 65536 else {
+                throw .field(tool: tool, field: "box")
+            }
+            self = act(.drag(fromX: cx-w/2, fromY: cy-h/2, toX: cx+w/2, toY: cy+h/2), "Dragging")
         case "drag" where str("from") != nil && str("to") != nil:
             self = act(.dragElements(from: str("from")!.trimmingCharacters(in: CharacterSet(charactersIn: "# ")),
                                      to: str("to")!.trimmingCharacters(in: CharacterSet(charactersIn: "# "))), "Dragging")
@@ -232,12 +304,14 @@ public enum Step: Sendable, Equatable {
             let name = try reqStr("name")
             self = act(.openApp(name: name), "Opening \(name)")
         case "open_url":
+            let url = try reqStr("url")
+            guard Tools.webURL(url) != nil else { throw .field(tool: tool, field: "url") }
             let newTab: Bool = switch a["new_tab"] {
             case .bool(let b): b
             case .string(let s): s.lowercased() == "true"
             default: false
             }
-            self = act(.openURL(url: try reqStr("url"), app: str("app"), newTab: newTab), "Opening link")
+            self = act(.openURL(url: url, app: str("app"), newTab: newTab), "Opening link")
         case "look":
             self = .look(callID: id, display: display, full: true)
         case "locate":
@@ -268,6 +342,25 @@ public enum Step: Sendable, Equatable {
         }
     }
 
+    /// Most keys one `key` call may press; with `until`, which ends the run early, more.
+    public static let maxKeys = 200
+    public static let maxKeysUntil = 2000
+
+    /// The keys of a `key` call as one space-separated sequence: "cmd + t" → "cmd+t", commas as
+    /// spaces, a trailing "x10" (or `repeat`) repeating the whole sequence, capped at `maxKeys`.
+    static func keySequence(_ combo: String, repeat count: Double?, max cap: Int = maxKeys) -> String {
+        let joined = combo.replacingOccurrences(of: #"\s*\+\s*"#, with: "+", options: .regularExpression)
+            .replacingOccurrences(of: ",", with: " ")
+        var keys = joined.split(whereSeparator: \.isWhitespace).map(String.init)
+        var times = count.map { Int(min(Double(cap), max(1, $0))) } ?? 1
+        if keys.count > 1, let last = keys.last, let n = Int(last.drop(while: { "x×".contains($0) })), "x×".contains(last.first!) {
+            keys.removeLast()
+            times = max(times, n)
+        }
+        let all = repeatElement(keys, count: min(times, cap)).joined()
+        return all.prefix(cap).joined(separator: " ")
+    }
+
     private static func number(_ v: JSONValue) -> Double? {
         let n: Double? = switch v {
         case .number(let n): n
@@ -296,7 +389,7 @@ public enum Step: Sendable, Equatable {
                 return .element(id)
             }
             guard let x = v?["x"].flatMap(number), let y = v?["y"].flatMap(number) else { return nil }
-            return .point(CGPoint(x: x, y: y), display: v?["display"].flatMap(number).map { DisplayID($0) })
+            return .point(CGPoint(x: x, y: y), display: v?["display"].flatMap(number).flatMap { DisplayID(exactly: $0) })
         default:
             return nil
         }
@@ -304,6 +397,33 @@ public enum Step: Sendable, Equatable {
 }
 
 extension Tools {
+    /// Only navigation that the address bar can perform on a website.
+    public static func webURL(_ raw: String) -> URL? {
+        guard !raw.isEmpty, raw.rangeOfCharacter(from: .controlCharacters) == nil,
+              let url = URL(string: raw.contains("://") ? raw : "https://" + raw),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
+    /// Validate an entire `steps` call before allowing any side effects. Live target and
+    /// focus checks still run immediately before each action, as the UI can change between steps.
+    public static func batchIssue(_ parts: [ToolCall], validate: (PlannedAction) -> String? = { _ in nil }) -> String? {
+        guard (1...64).contains(parts.count) else { return "Expected 1–64 actions in steps." }
+        for (index, part) in parts.enumerated() {
+            let prefix = "Action \(index+1): "
+            do {
+                switch try Step(part) {
+                case .act(_, let plan):
+                    if let problem = validate(plan) { return prefix + problem }
+                case .done where index == parts.count-1: break
+                default: return prefix + "Only actions and a final done are allowed."
+                }
+            } catch { return prefix + "Invalid fields for \(part.name.prefix(32))." }
+        }
+        return nil
+    }
+
     /// Actions `steps` may carry.
     public static let stepTools: Set<String> = ["click", "set_value", "select", "type_text", "key", "scroll", "drag", "open_app", "open_url", "done"]
 

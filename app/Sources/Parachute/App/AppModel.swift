@@ -36,7 +36,10 @@ final class AppModel: EngineHost {
     @ObservationIgnored lazy var executor = Executor(ax: ax)
     @ObservationIgnored let replies = SpokenReplies()
     @ObservationIgnored var engine: Engine!
+    @ObservationIgnored var scopedRun: (any ScopedRun)?
+    @ObservationIgnored var desktopTrial: DesktopTrial?
     @ObservationIgnored var capture: ScreenCapture?
+    @ObservationIgnored var captureTransition: Task<Void, Never>?
     @ObservationIgnored var voice: Voice?
     /// The on-device checks (d1), or their cloud stand-in.
     @ObservationIgnored var decider: Decider?
@@ -48,6 +51,8 @@ final class AppModel: EngineHost {
     /// Accessibility map refreshed in the background after UI events, valid while `generation` is
     /// still the watcher's.
     @ObservationIgnored var prefetched: (snapshot: AXSnapshot, generation: UInt64, time: Double)?
+    @ObservationIgnored var speechRevision = 0
+    @ObservationIgnored var holdActive = false
     @ObservationIgnored var prefetchTask: Task<Void, Never>?
     /// The last app in front other than Parachute: keyboard input must go there.
     @ObservationIgnored var lastExternalApp: NSRunningApplication?
@@ -55,6 +60,10 @@ final class AppModel: EngineHost {
     /// hasn't started yet from a finished one.
     @ObservationIgnored var navBaseline: AXSnapshotter.PageState?
     @ObservationIgnored var lastActionTime = 0.0
+    @ObservationIgnored var actionDisplay: DisplayID?
+    @ObservationIgnored var localTarget: CGRect?
+    @ObservationIgnored var actionFinished = 0.0
+    @ObservationIgnored var readyAt: (time: Double, generation: UInt64)?
     /// Start of an utterance kept while it reads as unfinished ("Can you…"), joined with the next.
     @ObservationIgnored var heldSpeech = ""
     @ObservationIgnored var heldExpiry: Task<Void, Never>?
@@ -85,23 +94,54 @@ final class AppModel: EngineHost {
         executor.keepPointer = Defaults.bool(.keepPointer, default: true)
         executor.visualFrame = { [weak self] id in self?.visual.frame(id) }
         executor.onCursorMove = { [weak self] _ in self?.override.noteAgentInput() }
+        executor.inputAllowed = { [weak self] pid in
+            guard let self, self.engine.sessionActive, !ScreenLock.isLocked,
+                  let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier == pid,
+                  !ProtectedUI.isProtected(pid: pid), self.desktopTrial?.focused != false else { return false }
+            return true
+        }
+        executor.textVisible = { [weak self] text in await self?.textOnScreen(text) ?? false }
+        executor.screenChanged = { [weak self] since in
+            guard let self else { return true }
+            return self.vision.changed(display: self.focusedDisplay(), since: since)
+        }
 
         lastExternalApp = NSWorkspace.shared.frontmostApplication.flatMap { $0.processIdentifier == getpid() ? nil : $0 }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, app.processIdentifier != getpid() else { return }
-            MainActor.assumeIsolated { self?.lastExternalApp = app }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if ProtectedUI.isProtected(pid: app.processIdentifier) {
+                    if self.sessionActive { self.endSession() }
+                    return
+                }
+                self.lastExternalApp = app
+            }
         }
         hotkeys.onToggleSession = { [weak self] in self?.toggleSession() }
+        hotkeys.beginHold = { [weak self] in self?.beginHold() ?? false }
+        hotkeys.endHold = { [weak self] cancel in self?.endHold(cancelled: cancel) }
         hotkeys.onEscEsc = { [weak self] in self?.stopAgent(); self?.endSession() }
         hotkeys.start()
         override.onOverride = { [weak self] in
-            guard let self, self.phase == .acting else { return }
+            guard let self, self.phase == .acting || self.phase == .thinking else { return }
+            self.scopedRun?.cancelled = true
+            self.desktopTrial?.interrupted = true
             self.engine.stop("You took over.")
             self.overlay.notice = "Paused: you took over"
         }
         override.start()
 
         AppLog.write("launch: ax \(Permissions.accessibility) · screen \(Permissions.screenRecording) · mic \(Permissions.microphone) · model \(ModelSettings.provider.name)/\(ModelSettings.model(for: ModelSettings.provider)) \(ModelSettings.isConfigured ? "ready" : "not set up")")
+        if !ModelSettings.isConfigured {
+            // A provider known only from the catalog (its endpoint and key variable) resolves once
+            // the catalog has loaded.
+            Task { [weak self] in
+                ModelCatalog.shared.load()
+                while ModelCatalog.shared.loading { try? await Task.sleep(for: .milliseconds(200)) }
+                if ModelSettings.isConfigured { self?.applyModelSettings() }
+            }
+        }
         Task { await prepareVoice() }
         watchPermissions()
         let decider = Decider(url: Defaults.string(.d1URL) ?? Defaults.d1URL)
@@ -116,7 +156,10 @@ final class AppModel: EngineHost {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.decider?.shutdown() }
         }
-        installDevHooks()
+        if ProcessInfo.processInfo.environment["PARACHUTE_DEV"] != nil,
+           let benchmark = Benchmark.allCases.first(where: { CommandLine.arguments.contains($0.rawValue) }) {
+            Task { await benchmark.run(in: self) }
+        } else { installDevHooks() }
     }
 
     /// Picks up permissions granted after launch (no relaunch needed for Accessibility or the
@@ -153,10 +196,12 @@ final class AppModel: EngineHost {
     }
 
     func startSession(listen: Bool = true) {
+        guard scopedRun == nil, ProtectedUI.desktopAvailable else { return }
         if !sessionActive {
             sessionActive = true
             ax.resetIDs()
             prefetched = nil
+            actionDisplay = nil; localTarget = nil; readyAt = nil; lastActionTime = 0; actionFinished = 0; navBaseline = nil
             visual.reset()
             screenText.reset()
             ScreenTextScanner.warmUp()
@@ -166,10 +211,15 @@ final class AppModel: EngineHost {
             overlay.resetSession()
             engine.startSession()
             vision.setActive(true)
-            Task { await startCapture() }
+            let prior = captureTransition, revision = engine.sessionRevision
+            captureTransition = Task { [weak self] in
+                await prior?.value
+                guard !Task.isCancelled, let self, self.sessionActive, self.engine.sessionRevision == revision else { return }
+                await self.startCapture()
+            }
         }
         withAnimation { overlay.mode = .listening }
-        guard listen else { return }
+        guard desktopTrial == nil, listen, !Defaults.bool(.holdToCommand, default: false) else { overlay.micActive = false; return }
         overlay.micActive = true
         startListening()
     }
@@ -177,14 +227,23 @@ final class AppModel: EngineHost {
     func endSession() {
         guard sessionActive else { return }
         sessionActive = false
-        voice?.stop()
+        stopListening()
         engine.endSession()
         watcher.stop()
         prefetchTask?.cancel()
+        prefetchTask = nil
         prefetched = nil
-        screenText.cancel()
+        screenText.reset()
+        visual.reset()
+        Task { await perceiver?.reset() }
         vision.setActive(false)
-        Task { await capture?.stop(); AppLog.write("capture: off") }
+        let prior = captureTransition
+        prior?.cancel()
+        captureTransition = Task { [weak self] in
+            await prior?.value
+            await self?.capture?.stop()
+            AppLog.write("capture: off")
+        }
         override.armed = false
         withAnimation(.easeOut(duration: 0.2)) {
             overlay.mode = .hidden
@@ -194,6 +253,12 @@ final class AppModel: EngineHost {
     }
 
     func stopAgent() {
+        desktopTrial?.interrupted = true
+        scopedRun?.cancelled = true
+        hotkeys.cancelHold()
+        voice?.discardReleasedCommand()
+        speechRevision &+= 1
+        decider?.newUtterance()
         engine.stop("Stopped.")
         override.armed = false
     }

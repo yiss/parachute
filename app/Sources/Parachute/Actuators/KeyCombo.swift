@@ -58,6 +58,30 @@ struct KeyCombo: Equatable {
 
     var flags: CGEventFlags { Self.flags(modifiers) }
 
+    /// The combos of a `key` action, pressed in order ("down left down" → three).
+    static func sequence(_ combos: String) -> [String] {
+        combos.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
+    /// Length of the shortest unit `keys` repeats (the whole sequence when it doesn't repeat).
+    static func cycleLength(_ keys: [String]) -> Int {
+        guard keys.count > 1 else { return 1 }
+        for n in 1...keys.count / 2 where keys.count % n == 0 {
+            if (0..<keys.count).allSatisfy({ keys[$0] == keys[$0 % n] }) { return n }
+        }
+        return keys.count
+    }
+
+    /// "↓ ← ×10", "↓ → ↓ ←", "⌘T": a sequence as the HUD shows it.
+    static func label(_ combos: String) -> String {
+        let keys = sequence(combos)
+        let symbols = keys.map { KeyCombo($0)?.symbols ?? $0 }
+        guard keys.count > 1 else { return symbols.first ?? combos }
+        let n = cycleLength(keys)
+        if n < keys.count { return symbols.prefix(n).joined(separator: " ") + " ×\(keys.count / n)" }
+        return keys.count <= 6 ? symbols.joined(separator: " ") : symbols.prefix(5).joined(separator: " ") + " … (\(keys.count) keys)"
+    }
+
     /// "⇧⌘T", "Return", "⌘←": modifiers in the order macOS menus show them.
     var symbols: String {
         let names = ["return": "Return", "enter": "Return", "esc": "Esc", "escape": "Esc", "space": "Space", "tab": "Tab",

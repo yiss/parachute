@@ -8,6 +8,7 @@ struct RunTrace {
     private let start = ContinuousClock.now
     private let log: (String) -> Void
     private let id: String
+    private let includeContent: Bool
     private var prompt = 0, hit = 0, miss = 0, completion = 0
     private var modelMs = 0.0, actMs = 0.0, lookMs = 0.0, perceiveMs = 0.0
     /// USD per 1M tokens (cache hit, cache miss, output), when known for the model: the log then
@@ -16,11 +17,12 @@ struct RunTrace {
 
     static let traceDir: URL? = ProcessInfo.processInfo.environment["PARACHUTE_TRACE"].map { URL(fileURLWithPath: $0) }
 
-    init(text: String, model: String, log: @escaping (String) -> Void) {
+    init(text: String, model: String, includeContent: Bool = false, log: @escaping (String) -> Void) {
+        self.includeContent = includeContent
         self.log = log
         prices = Self.prices[model]
         id = String(Int(Date().timeIntervalSince1970))
-        log("⏱ run \(id): \"\(text)\"")
+        log("⏱ run \(id): " + (includeContent ? "\"\(text)\"" : "\(text.count) characters"))
     }
 
     @MainActor static func timed<T>(_ op: @MainActor () async -> T) async -> (T, Double) {
@@ -44,7 +46,8 @@ struct RunTrace {
         guard !frames.isEmpty else { return "unchanged" }
         return zip(frames, notes + Array(repeating: "", count: max(0, frames.count - notes.count))).map { fr, note in
             let kind = fr.full ? "full" : "Δ\(fr.regions.count)"
-            return "f\(fr.keyframeID ?? 0) \(kind) \(Int(fr.imageSize.width))x\(Int(fr.imageSize.height)) \(fr.jpeg.count / 1024) KB [\(note)]"
+            let extra = includeContent ? " [\(note)]" : ""
+            return "f\(fr.keyframeID ?? 0) \(kind) \(Int(fr.imageSize.width))x\(Int(fr.imageSize.height)) \(fr.jpeg.count / 1024) KB" + extra
         }.joined(separator: ", ")
     }
 
@@ -53,7 +56,7 @@ struct RunTrace {
         log("⏱   perceive: ax \(f(axMs)) ms (\(axDesc(ax))) · screen \(f(frameMs)) ms: \(framesDesc(frames, notes))")
     }
 
-    mutating func turn(_ n: Int, _ t: AssistantTurn, requestBytes: Int, images: Int) {
+    mutating func turn(_ n: Int, _ t: AssistantTurn, requestBytes: Int, images: Int, serializationMs: Double) {
         let total = Self.ms(t.timings.total)
         modelMs += total
         let u = t.usage ?? Usage()
@@ -61,12 +64,12 @@ struct RunTrace {
         let ft = t.timings.firstToken.map { f(Self.ms($0)) } ?? "-"
         let ftc = t.timings.firstToolCall.map { f(Self.ms($0)) } ?? "-"
         let hdr = t.timings.headers.map { f(Self.ms($0)) } ?? "-"
-        log("⏱   turn \(n): \(t.toolCalls.map(\.name).joined(separator: ", ")) · headers \(hdr) / first token \(ft) / first tool \(ftc) / total \(f(total)) ms · prompt \(u.promptTokens) (hit \(u.promptCacheHitTokens), miss \(u.promptCacheMissTokens)) · out \(u.completionTokens) · body \(requestBytes / 1024) KB, \(images) img")
+        log("⏱   turn \(n): \(t.toolCalls.map(\.name).joined(separator: ", ")) · headers \(hdr) / first token \(ft) / first tool \(ftc) / total \(f(total)) ms · prompt \(u.promptTokens) (hit \(u.promptCacheHitTokens), miss \(u.promptCacheMissTokens)) · out \(u.completionTokens) · body \(requestBytes / 1024) KB, \(images) img · serialize \(f(serializationMs)) ms · model \(t.reportedModel ?? "unknown")")
     }
 
     mutating func action(_ name: String, ms: Double, args: String) {
         actMs += ms
-        log("⏱     \(name) \(f(ms)) ms \(args.prefix(140))")
+        log("⏱     \(name) \(f(ms)) ms" + (includeContent ? " \(args.prefix(140))" : ""))
     }
 
     mutating func look(settleMs: Double, axMs: Double, ax: AXSnapshot?, frameMs: Double, frames: [CapturedFrame], notes: [String]) {

@@ -22,8 +22,6 @@ final class VisualNodes {
     /// Stable key (role, text, rounded position) → id.
     private var keys: [String: String] = [:]
     private var next = 1
-    /// When the text nodes were read.
-    private(set) var textTime: Double = 0
 
     func frame(_ id: String) -> CGRect? { nodes[id]?.frame }
     /// Read as text (expires with the screen), rather than found with `locate`.
@@ -33,27 +31,25 @@ final class VisualNodes {
         nodes = [:]
         keys = [:]
         next = 1
-        textTime = 0
     }
 
     /// A node found with `locate`.
-    func located(_ what: String, frame: CGRect) -> Node {
-        let node = Node(id: id(for: "L|\(what.lowercased())|\(Int(frame.midX / 24))|\(Int(frame.midY / 24))"), label: what, role: "Located",
+    func located(_ what: String, frame: CGRect, window: String) -> Node {
+        let node = Node(id: id(for: "L|\(window)|\(what.lowercased())|\(Int(frame.midX / 24))|\(Int(frame.midY / 24))"), label: what, role: "Located",
                         frame: frame, time: HostClock.now())
         nodes[node.id] = node
         return node
     }
 
     /// Replaces the text nodes (located ones stay).
-    func replaceText(_ text: [(label: String, button: Bool, frame: CGRect)], time: Double) {
+    func replaceText(_ text: [(label: String, button: Bool, frame: CGRect)], time: Double, window: String) {
         nodes = nodes.filter { $0.value.role == "Located" }
         for t in text {
             let role = t.button ? "Button" : "Text"
-            let key = "\(role)|\(t.label.lowercased())|\(Int(t.frame.midX / 16))|\(Int(t.frame.midY / 16))"
+            let key = "\(window)|\(role)|\(t.label.lowercased())|\(Int(t.frame.midX / 16))|\(Int(t.frame.midY / 16))"
             let node = Node(id: id(for: key), label: t.label, role: role, frame: t.frame, time: time)
             nodes[node.id] = node
         }
-        textTime = time
     }
 
     private func id(for key: String) -> String {
@@ -91,14 +87,14 @@ final class VisualNodes {
 
     /// The snapshot with labels filled in (`labels`: element index → text) and the visual nodes
     /// inside `snap.windowFrame` placed under the deepest container that holds them.
-    func merge(into snap: AXSnapshot, labels: [Int: String], includeText: Bool = true) -> AXSnapshot {
+    func merge(into snap: AXSnapshot, labels: [Int: String], include: (Node) -> Bool) -> AXSnapshot {
         var s = snap
         for (i, label) in labels where s.elements.indices.contains(i) && s.elements[i].label.isEmpty {
             s.elements[i].label = label
         }
         let window = snap.windowFrame.isEmpty ? CGRect.infinite : snap.windowFrame.insetBy(dx: -2, dy: -2)
         let extra = Self.readingOrder(nodes.values.filter {
-            (includeText || $0.role == "Located") && window.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY))
+            include($0) && window.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY))
         })
         guard !extra.isEmpty else { return s }
         // Insert each after the last descendant of its deepest containing container.

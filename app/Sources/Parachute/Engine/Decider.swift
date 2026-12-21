@@ -53,24 +53,36 @@ final class Decider {
     }
 
     func shutdown() {
+        newUtterance()
         process?.terminate()
         process = nil
     }
 
     struct Verdict { var intent: String; var complete: Double }
+    private var intentJob: (text: String, task: Task<Verdict?, Never>)?
+
+    func newUtterance() {
+        intentJob?.task.cancel()
+        intentJob = nil
+    }
 
     /// What the user is doing (command, correction, stop, question, chitchat) and P(finished).
     func classify(_ text: String) async -> Verdict? {
-        guard ready, let a = try? await client.ask(state: text, images: [], questions: D1Questions.intent) else { return nil }
-        return Verdict(intent: a["intent"]?.choice ?? "command", complete: a.probability("command_complete") ?? 1)
+        guard ready else { return nil }
+        if let job = intentJob, job.text == text { return await job.task.value }
+        newUtterance()
+        let job = Task<Verdict?, Never> { [client] in
+            guard let a = try? await client.ask(state: text, images: [], questions: D1Questions.intent), !Task.isCancelled,
+                  let complete = a.probability("command_complete") else { return nil }
+            return Verdict(intent: a["intent"]?.choice ?? "command", complete: complete)
+        }
+        intentJob = (text, job)
+        return await job.value
     }
 
     /// True when the (partial) utterance already reads as a complete instruction.
     func isCompleteCommand(_ text: String) async -> Bool {
-        guard ready, backend == .local else { return false }
-        guard let answers = try? await client.ask(state: text, images: [], questions: D1Questions.intent) else { return false }
-        let complete = answers.probability("command_complete") ?? 0
-        let intent = answers["intent"]?.choice ?? "command"
-        return complete >= 0.7 && intent != "chitchat"
+        guard backend == .local, let verdict = await classify(text) else { return false }
+        return verdict.complete >= 0.7 && verdict.intent != "chitchat"
     }
 }

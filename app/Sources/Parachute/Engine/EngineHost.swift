@@ -3,17 +3,60 @@ import Foundation
 import ParachuteCore
 import ParachuteKit
 
+/// An isolated app benchmark can narrow the available tools and the observed surface.
+/// It uses the same streaming decision, step parsing, execution and cancellation loop.
+@MainActor protocol ScopedRun: AnyObject {
+    var instructions: String { get }
+    var toolsJSON: String { get }
+    var maxTurns: Int { get }
+    var expired: Bool { get }
+    var cancelled: Bool { get set }
+    var verified: Int? { get }
+    var over: Bool { get }
+    func observe() async -> ScopedObservation?
+    /// Deliver an action to the owned view. External 2048 uses the guarded desktop path.
+    func perform(_ request: ActionRequest, executor: Executor) async -> ActionResult
+    func accepts(_ name: String, actions: Int) -> Bool
+    func batchIssue(_ parts: [ToolCall]) -> String?
+    func reviewCompletion() async -> CanvasEvidence?
+    func willExecute(_ call: ToolCall)
+    func recordTurn(_ turn: AssistantTurn)
+}
+
+extension ScopedRun {
+    func batchIssue(_ parts: [ToolCall]) -> String? { nil }
+    func reviewCompletion() async -> CanvasEvidence? { nil }
+    func willExecute(_ call: ToolCall) {}
+    func recordTurn(_ turn: AssistantTurn) {}
+}
+
+struct ScopedObservation {
+    let text: String
+    let changed: Bool
+    var jpeg: Data?
+
+    func append(to conversation: inout Conversation) {
+        if let jpeg { conversation.appendScreen(header: text, image: ScreenImage(jpeg: jpeg)) }
+        else { conversation.appendNote(text) }
+    }
+}
+
 /// What the engine needs from the app. Everything is async so the engine can simply `await` an
 /// animation or an action in order.
 @MainActor
 protocol EngineHost: AnyObject {
+    var desktopTrial: DesktopTrial? { get }
+    var scopedRun: (any ScopedRun)? { get }
     /// Finds something on screen from a description (d1 grounding): a v id and its frame.
     func locate(_ what: String) async -> (id: String, frame: CGRect)?
     /// A sheet or window that opened after `since` (host time), from accessibility events.
     func structuralChange(since: Double) -> String?
+    func recentEvents(since: Double, excluding: Set<UInt64>) async -> [String]
     func overlay(_ command: OverlayCommand) async
     func perform(_ request: ActionRequest) async -> ActionResult
     func axSnapshot() async -> AXSnapshot?
+    func visibleGrid(in window: AXSnapshot) -> NumericGrid?
+    func canvasInsights(in window: AXSnapshot, for frame: CapturedFrame) -> String?
     /// Text of the focused page/document (optionally only lines matching `query`).
     func pageText(query: String?) async -> String
     func windows() -> [WindowInfo]
@@ -53,6 +96,7 @@ struct CapturedFrame: Sendable {
     /// Captured source size in pixels (`regions[].src` space); zero = same as the image.
     var srcSize: CGSize = .zero
     var reason = ""
+    var damage: [CGRect] = []
 }
 
 struct FrameRegion: Sendable {

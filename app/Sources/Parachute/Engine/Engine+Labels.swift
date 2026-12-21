@@ -43,7 +43,7 @@ extension Engine {
             if let into, let n = name(into) { return (submit ? "Searching in " : "Typing in ") + n }
             let t = text.count > 24 ? String(text.prefix(23)) + "…" : text
             return "Typing “\(t)”"
-        case let .key(combo): return "Pressing " + (KeyCombo(combo)?.symbols ?? combo)
+        case let .key(combo): return "Pressing " + KeyCombo.label(combo)
         case let .scroll(_, _, _, dy): return dy < 0 ? "Scrolling up" : "Scrolling down"
         case .drag: return "Dragging"
         case let .openApp(app): return "Opening \(app)"

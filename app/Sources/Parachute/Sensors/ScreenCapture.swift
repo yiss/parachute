@@ -62,26 +62,35 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
-    func start() async throws {
+    func start(windowID: CGWindowID? = nil, windowDisplay: CGDirectDisplayID? = nil) async throws {
         guard !running else { return }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: windowID == nil)
         let me = content.applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
-        var newStreams: [ObjectIdentifier: StreamInfo] = [:]
-        for display in content.displays {
-            let filter = SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
-            let config = SCStreamConfiguration()
-            let size = CGSize(width: display.width, height: display.height)
-            Self.apply(config: config, size: size)
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 2)
-            let stream = SCStream(filter: filter, configuration: config, delegate: self)
-            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-            try await stream.startCapture()
-            newStreams[ObjectIdentifier(stream)] = StreamInfo(stream: stream, display: display.displayID, size: size,
-                                                              frame: CGDisplayBounds(display.displayID))
-        }
-        lock.withLock {
-            streams = newStreams
-            running = true
+        do {
+            // A scoped capture is restricted to one window and never falls back to the desktop.
+            let window = content.windows.first { $0.windowID == windowID }
+            if windowID != nil && window == nil { throw CocoaError(.fileNoSuchFile) }
+            for display in content.displays {
+                if window != nil, display.displayID != (windowDisplay ?? CGMainDisplayID()) { continue }
+                let filter = window.map { SCContentFilter(desktopIndependentWindow: $0) } ?? SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
+                let config = SCStreamConfiguration()
+                let size = window?.frame.size ?? CGSize(width: display.width, height: display.height)
+                Self.apply(config: config, size: size)
+                if window != nil { config.ignoreShadowsSingleWindow = true }
+                config.minimumFrameInterval = CMTime(value: 1, timescale: 2)
+                let stream = SCStream(filter: filter, configuration: config, delegate: self)
+                try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+                // The first complete frame may arrive before startCapture returns, and can be the
+                // only frame on a still display. Publish its geometry before starting the stream.
+                let info = StreamInfo(stream: stream, display: display.displayID, size: size, frame: window?.frame ?? CGDisplayBounds(display.displayID))
+                lock.withLock { streams[ObjectIdentifier(stream)] = info }
+                try await stream.startCapture()
+            }
+            guard !lock.withLock({ streams.isEmpty }) else { throw CocoaError(.fileNoSuchFile) }
+            lock.withLock { running = true }
+        } catch {
+            await stop()
+            throw error
         }
     }
 
@@ -89,6 +98,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let current = lock.withLock {
             let all = streams.values.map(\.stream)
             streams = [:]
+            latest = [:]
+            fps = 0; burstUntil = 0; active = false
             running = false
             return all
         }
@@ -121,8 +132,9 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let now = HostClock.now()
         lock.withLock {
+            // A single stream can deliver complete frames with no damage indefinitely.
+            if !dirty.isEmpty || latest[meta.display] == nil { lastChange = now }
             latest[meta.display] = (pixelBuffer, now)
-            if !dirty.isEmpty || latest.count == 1 { lastChange = now }
         }
         onFrame?(pixelBuffer, meta.display, CMTimeGetSeconds(pts), dirty, meta.frame)
     }
@@ -179,6 +191,11 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let image = CIImage(cvPixelBuffer: entry.buffer)
         guard let cg = Self.ciContext.createCGImage(image, from: image.extent) else { return nil }
         return (cg, frame, entry.time)
+    }
+
+    static func image(from buffer: CVPixelBuffer) -> CGImage? {
+        let image = CIImage(cvPixelBuffer: buffer)
+        return ciContext.createCGImage(image, from: image.extent)
     }
 
 

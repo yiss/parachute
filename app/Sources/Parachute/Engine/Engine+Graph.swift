@@ -5,33 +5,40 @@ import ParachuteKit
 
 /// The UI graph in the conversation: full maps or changes, the focused view, other windows.
 extension Engine {
-    func appendAX(_ ax: AXSnapshot) -> Bool {
+    func clearGraph() {
+        lastAX = nil; lastAXSent = nil; lastGrid = nil; graphChangeFrames = []; diffsSinceFull = 0
+    }
+
+    @discardableResult func appendAX(_ ax: AXSnapshot, request: String? = nil) -> Bool {
         lastAX = ax
         // The user's notes for this app, once per conversation.
         if !notesSent.contains(ax.app), let notes = AppNotes.notes(for: ax.app) {
             notesSent.insert(ax.app)
             conversation.appendNote("[notes from the user for \(ax.app)] \(notes)")
         }
-        recordGraphChanges(from: lastAXSent, to: ax)
-        // Big windows: what the task needs in full, the rest collapsed per container.
-        let full = Prompt.renderAXFocused(ax, targets: focusTargets())
-        var changed = true
-        if let prev = lastAXSent, diffsSinceFull < 5, let diff = Prompt.renderAXDiff(from: prev, to: ax),
-           diff.count * 10 < full.count * 6 {
-            conversation.appendNote(diff)
-            changed = diff != "[ax] unchanged"
-            if changed { diffsSinceFull += 1 }
-        } else {
-            if let prev = lastAXSent { changed = Prompt.renderAX(prev) != Prompt.renderAX(ax) }
-            conversation.appendNote(full)
-            diffsSinceFull = 0
+        let view = Prompt.graphView(ax, targets: request.map { FocusTargets([$0]) } ?? focusTargets())
+        let update = view.observation(from: lastAXSent, refresh: diffsSinceFull >= 5)
+        let changed = lastAXSent?.text != view.text || lastAXSent?.snapshot.elements != view.snapshot.elements
+        recordGraphChanges(from: lastAXSent?.snapshot, to: view.snapshot)
+        var note = update
+        let grid = host?.visibleGrid(in: ax)
+        let previous = lastAXSent?.snapshot
+        let sameWindow = previous?.pid == ax.pid && previous?.windowID == ax.windowID && previous?.url == ax.url
+        if let grid {
+            note += "\n" + SlidingGrid.describe(grid, previous: sameWindow ? lastGrid : nil)
+        } else if sameWindow, lastGrid != nil {
+            note += "\n[grid unavailable; previous cells may be stale]"
         }
-        lastAXSent = ax
-        return changed
+        let gridChanged = grid != lastGrid
+        lastGrid = grid
+        conversation.appendNote(note)
+        if update.hasPrefix(view.text) { diffsSinceFull = 0 } else if changed { diffsSinceFull += 1 }
+        lastAXSent = view
+        return changed || gridChanged
     }
 
     func appendOtherWindows() {
-        let windows = WindowList.current().filter { !$0.focused && !$0.title.isEmpty }.prefix(6)
+        let windows = (host?.windows() ?? []).filter { !$0.focused && !$0.title.isEmpty }.prefix(6)
         let line = windows.map { "\($0.app) — “\($0.title.prefix(60))”" }.joined(separator: " · ")
         guard line != lastOtherWindows else { return }
         lastOtherWindows = line
@@ -39,30 +46,26 @@ extension Engine {
     }
 
     func recordGraphChanges(from old: AXSnapshot?, to new: AXSnapshot) {
-        guard let old, old.pid == new.pid, old.windowTitle == new.windowTitle else { graphChangeFrames = []; return }
-        let before = Dictionary(old.elements.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        guard let old, old.pid == new.pid, old.windowID == new.windowID, old.windowTitle == new.windowTitle, old.url == new.url,
+              old.elements.map(\.id) == new.elements.map(\.id) else { graphChangeFrames = []; return }
         var frames: [CGRect] = []
-        for e in new.elements {
-            if let b = before[e.id] {
-                if b.label != e.label || b.value != e.value || b.range != e.range || b.enabled != e.enabled || b.focused != e.focused || b.frame != e.frame {
-                    frames += [e.frame, b.frame]
-                }
-            } else {
-                frames.append(e.frame)
-            }
+        for (b, e) in zip(old.elements, new.elements) {
+            guard b.frame == e.frame, b.depth == e.depth else { graphChangeFrames = []; return }
+            if !e.container, e != b, Prompt.elementText(e) != Prompt.elementText(b) { frames.append(e.frame) }
         }
-        let now = Set(new.elements.map(\.id))
-        frames += old.elements.filter { !now.contains($0.id) }.map(\.frame)
         graphChangeFrames = frames.filter { $0.width > 1 && $0.height > 1 }
     }
 
     /// Every change region is (almost) entirely covered by graph elements that changed: the text
     /// already tells the model what happened, so the image can stay home.
     func explainedByGraph(_ f: CapturedFrame, read: ScreenRead?) -> Bool {
-        guard !f.full, !f.regions.isEmpty, !graphChangeFrames.isEmpty else { return false }
+        guard !f.full, !f.damage.isEmpty, !graphChangeFrames.isEmpty, f.srcSize.width > 0, f.srcSize.height > 0,
+              f.regions.allSatisfy({ $0.note == "changed" }) else { return false }
         if let read, read.modal >= 0.6 || read.error >= 0.6 { return false }
         let changed = graphChangeFrames
-        for rect in changeRects(f) {
+        for tile in f.damage {
+            let rect = tile.applying(CGAffineTransform(scaleX: f.displayFrame.width / f.srcSize.width, y: f.displayFrame.height / f.srcSize.height))
+                .offsetBy(dx: f.displayFrame.minX, dy: f.displayFrame.minY)
             guard rect.width > 0, rect.height > 0 else { continue }
             var inside = 0, total = 0
             for i in 0..<12 { for j in 0..<12 {

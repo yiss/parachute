@@ -211,7 +211,8 @@ final class LiquidGlassView: NSView {
         if shapes.isEmpty { shapes.append(Shape(rect: SIMD4(-1e4, -1e4, 1, 1), radius: 0)) }
         // Waiting for a drawable can block (the GPU or the window server is busy): never on the
         // main thread.
-        nonisolated(unsafe) let layer = metalLayer, queue = queue, pipeline = pipeline, texture = backdrop
+        nonisolated(unsafe) let layer = metalLayer, texture = backdrop
+        let queue = queue, pipeline = pipeline
         let inFlight = inFlight, frameShapes = shapes, frameParams = params
         inFlight.withLock { $0 += 1 }
         Self.renderQueue.async {

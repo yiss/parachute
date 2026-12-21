@@ -59,6 +59,16 @@ public struct UIElementInfo: Codable, Sendable, Equatable {
     /// Sliders, progress bars, steppers: their range and position.
     public var range: ValueRange? = nil
 
+    /// AX checkboxes and model requests can express the same state in different ways.
+    /// An unknown or mixed value must never be treated as off.
+    public static func checkedState(_ value: String?) -> Bool? {
+        switch value?.lowercased() {
+        case "1", "true", "on", "checked", "selected": true
+        case "0", "false", "off", "unchecked": false
+        default: nil
+        }
+    }
+
     public init(id: String, role: String, label: String, value: String?, frame: CGRect, enabled: Bool, focused: Bool,
                 depth: Int = 0, container: Bool = false, range: ValueRange? = nil) {
         self.id = id; self.role = role; self.label = label; self.value = value
@@ -81,6 +91,8 @@ public struct ValueRange: Codable, Sendable, Equatable {
 }
 
 public struct AXSnapshot: Codable, Sendable, Equatable {
+    /// Session-local accessibility window identity, including same-title windows.
+    public var windowID: String? = nil
     public var timestamp: Date
     public var app: String
     public var bundleID: String
@@ -143,10 +155,13 @@ public struct ActionRequest: Codable, Sendable, Equatable, Identifiable {
     public var label: String
     /// Keys held during a click or drag: "cmd", "shift", "option", "ctrl".
     public var modifiers: [String]
+    /// For a repeated key sequence: text whose appearance on screen ends the repetition.
+    public var until: String?
 
-    public init(id: UInt64, action: Action, expect: String? = nil, label: String = "", modifiers: [String] = []) {
+    public init(id: UInt64, action: Action, expect: String? = nil, label: String = "", modifiers: [String] = [], until: String? = nil) {
         self.id = id; self.action = action; self.expect = expect; self.label = label
         self.modifiers = modifiers
+        self.until = until
     }
 }
 
