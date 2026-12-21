@@ -22,13 +22,15 @@ at 4× with DeepSeek-V4.1-Flash-1214; the request was sent as text.
 
 ## Features
 
-- **Voice only.** On-device speech recognition; "stop", "wait" and "cancel" never leave the Mac.
+- **Voice control.** Use hands-free listening or hold right Option. Parachute handles short
+  stop commands locally once they are transcribed.
 - **Works through the UI.** Acts on visible controls like a person would. No scripts.
-- **Fast.** Steps run as the model writes them, each checked before and after. About a second per turn.
-- **Any model.** DeepSeek by default; any OpenAI-compatible provider or local endpoint.
-- **Safe by default.** Never touches system password or permission prompts, never acts on a locked
-  screen, and hands control back as soon as you move the mouse or type.
-- **Small footprint.** 0% CPU on a still screen.
+- **Streaming actions.** Parachute checks each batch before starting it and can execute a
+  complete tool call while the model generates the next one. Latency varies by provider and task.
+- **Model choice.** DeepSeek by default, [Fireworks Nexus](https://docs.fireworks.ai/nexus),
+  or another OpenAI-compatible provider or local endpoint.
+- **User control.** Lock and protected-window checks can stop input. Moving the mouse or typing
+  during a command interrupts Parachute. Keep sensitive actions under supervision.
 
 ## Requirements
 
@@ -63,18 +65,27 @@ Personal Team works).
    Teams saying I'm running late".
 3. Stop with "stop", Esc twice, the stop button, or by moving the mouse.
 
+To control when a command ends, enable **Hold right Option to speak** in **Settings → General →
+Shortcuts**. Tap right ⌘ to start a session, hold right ⌥ while speaking, then release it to submit.
+Another key or a mouse click during the hold discards the recording.
+
+Your configured model chooses the actions, including shortcuts and repeated keys. Parachute
+tracks changes on your Mac, checks targets and reports what happened after each batch.
+
 ## Privacy
 
-- The screen is captured only during a session, and frames stay in memory.
+- During normal sessions, Parachute processes captured screens in memory. Development tools
+  can save screenshots locally.
 - Audio and screen checks stay on your Mac unless you choose cloud services for them.
-- Your model provider receives your words, the focused window's controls as text, and crops of
-  what changed on screen.
-- Logs stay local in `~/Library/Logs/Parachute.log`.
+- Your model provider can receive your words, visible controls, window titles, recognized text,
+  and, for image-capable models, full screenshots or crops. Close unrelated sensitive content first.
+- Local diagnostics are in `~/Library/Logs/Parachute.log`. Ordinary command timing logs omit the
+  request, tool arguments and answer. Explicit request traces can include them.
 
 ## Documentation
 
 - [Architecture](docs/architecture.md): how it works and the design decisions behind it
-- [Development](docs/development.md): tests, dev hooks, tracing, benchmarks
+- [Development](docs/development.md): building, testing and debugging the app
 
 ## License
 
